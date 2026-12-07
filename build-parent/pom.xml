@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+    Standalone replacement for the private parent POM referenced by upstream
+    (com.eischet.root:lib-public, hosted at repo.srv.eischet.net, which is not
+    publicly resolvable - the original returns HTTP 404).
+
+    This POM recreates, with the upstream coordinates, the minimal parts of the
+    private parent that this build actually needs: the Java 17 compiler
+    configuration. All other configuration (javadoc, sources) lives in the root
+    pom.xml itself, as it does upstream.
+
+    The coordinates MUST stay in sync with the <parent> block of the root
+    pom.xml; that block resolves this file via <relativePath>, so nothing is
+    ever fetched from a repository.
+
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>com.eischet.root</groupId>
+    <artifactId>lib-public</artifactId>
+    <version>1.0.16</version>
+    <packaging>pom</packaging>
+
+    <name>Standalone replacement for the private lib-public parent POM</name>
+    <description>Minimal recreation of com.eischet.root:lib-public:1.0.16 so that ews-java-api builds standalone.</description>
+
+    <properties>
+        <maven.compiler.release>17</maven.compiler.release>
+        <maven-compiler-plugin.version>3.13.0</maven-compiler-plugin.version>
+    </properties>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>${maven-compiler-plugin.version}</version>
+                <configuration>
+                    <release>${maven.compiler.release}</release>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+
+</project>

@@ -28,6 +28,15 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
+    <parent>
+        <!-- Recreated locally in build-parent/ (see its header comment); the
+             original parent at repo.srv.eischet.net is not publicly resolvable. -->
+        <groupId>com.eischet.root</groupId>
+        <artifactId>lib-public</artifactId>
+        <version>1.0.16</version>
+        <relativePath>build-parent/pom.xml</relativePath>
+    </parent>
+
     <groupId>com.eischet</groupId>
     <artifactId>ews-java-api</artifactId>
     <packaging>pom</packaging>
@@ -37,13 +46,10 @@
     <properties>
         <revision>2.3.2</revision>
 
-        <maven.compiler.release>17</maven.compiler.release>
-
         <!--  Dependencies [BUILD]:  -->
         <maven-checkstyle-plugin.version>2.16</maven-checkstyle-plugin.version>
         <maven-gpg-plugin.version>1.6</maven-gpg-plugin.version>
         <maven-javadoc-plugin.version>3.6.3</maven-javadoc-plugin.version>
-        <maven-compiler-plugin.version>3.13.0</maven-compiler-plugin.version>
         <nexus-staging-maven-plugin.version>1.6.5</nexus-staging-maven-plugin.version>
         <maven-source-plugin.version>2.4</maven-source-plugin.version>
         <animal-sniffer-maven-plugin.version>1.14</animal-sniffer-maven-plugin.version>
@@ -155,14 +161,6 @@
                         </goals>
                     </execution>
                 </executions>
-            </plugin>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-compiler-plugin</artifactId>
-                <version>${maven-compiler-plugin.version}</version>
-                <configuration>
-                    <release>${maven.compiler.release}</release>
-                </configuration>
             </plugin>
         </plugins>
         <!-- Used to bump all of the various core plugins up to Maven current.
