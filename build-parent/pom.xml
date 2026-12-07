@@ -29,6 +29,7 @@
     <description>Minimal recreation of com.eischet.root:lib-public:1.0.16 so that ews-java-api builds standalone.</description>
 
     <properties>
+        <revision>2.3.2</revision>
         <maven.compiler.release>17</maven.compiler.release>
         <maven-compiler-plugin.version>3.13.0</maven-compiler-plugin.version>
     </properties>
@@ -42,6 +43,35 @@
                 <configuration>
                     <release>${maven.compiler.release}</release>
                 </configuration>
+            </plugin>
+            <!-- CI-friendly versions: resolves ${revision} in installed/deployed
+                 POMs. The private upstream parent almost certainly provided this
+                 too, otherwise <version>${revision}</version> would produce
+                 unresolvable POMs on install. -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>flatten-maven-plugin</artifactId>
+                <version>1.6.0</version>
+                <configuration>
+                    <updatePomFile>true</updatePomFile>
+                    <flattenMode>resolveCiFriendliesOnly</flattenMode>
+                </configuration>
+                <executions>
+                    <execution>
+                        <id>flatten</id>
+                        <phase>process-resources</phase>
+                        <goals>
+                            <goal>flatten</goal>
+                        </goals>
+                    </execution>
+                    <execution>
+                        <id>flatten.clean</id>
+                        <phase>flatten.clean</phase>
+                        <goals>
+                            <goal>clean</goal>
+                        </goals>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>

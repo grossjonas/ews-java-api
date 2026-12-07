@@ -41,11 +41,9 @@
     <artifactId>ews-java-api</artifactId>
     <packaging>pom</packaging>
 
-    <version>2.3.2</version>
+    <version>${revision}</version>  <!-- revision is defined in build-parent/pom.xml -->
 
     <properties>
-        <revision>2.3.2</revision>
-
         <!--  Dependencies [BUILD]:  -->
         <maven-checkstyle-plugin.version>2.16</maven-checkstyle-plugin.version>
         <maven-gpg-plugin.version>1.6</maven-gpg-plugin.version>
