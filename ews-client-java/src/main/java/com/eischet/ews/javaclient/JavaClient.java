@@ -232,7 +232,11 @@ public class JavaClient implements ExchangeHttpClient {
                 if (cookies != null) {
                     cookies.addAll(response.headers().allValues("Set-Cookie"));
                 }
-                log.info("Response: " + response.statusCode() + " " + response.body());
+                if (debugLogging) {
+                    log.info("Response: " + response.statusCode() + " " + response.body());
+                } else {
+                    log.fine("Response: " + response.statusCode());
+                }
                 return response.statusCode();
             } catch (URISyntaxException e) {
                 throw new EWSHttpException("invalid request URI: " + getUrl(), e);

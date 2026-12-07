@@ -1,5 +1,20 @@
 # This is an unofficial fork of Microsoft's EWS-Java-API
 
+## Standalone build
+
+Since v2.3.2 upstream depends on a private parent POM (`com.eischet.root:lib-public`) that is not
+publicly available, this branch builds standalone: the parent is replaced by inline compiler
+configuration (Java 17), versions are pinned literally, and the private `repo.srv.eischet.net`
+repositories have been removed from the POMs. All dependencies resolve from Maven Central.
+
+Build with:
+
+```
+mvn install
+```
+
+Use the `ews-client-apache5` module (Apache HTTP Components 5.x); see "What to use" below.
+
 ## Why:
 
 Microsoft has stopped working on the EWS-Java-API, as announced July 19th 2018. There's a new "Graph" API to replace it.
