@@ -253,12 +253,15 @@ public class ApacheHttpClient implements ExchangeHttpClient {
             // If that is not possible, we simply cleanup the whole connection
             if (response != null && response.getEntity() != null) {
                 EntityUtils.consume(response.getEntity());
+            } else if (httpPost != null) {
+                // Parity with the apache4 client's httpPost.releaseConnection():
+                // abort an execution that may still be in flight and release its connection.
+                httpPost.abort();
+                if (response != null) {
+                    // Response without an entity: closing it returns the connection to the pool.
+                    response.close();
+                }
             }
-            // There's no releaseConnection method anymore. Doing nothing here.
-            // else if (httpPost != null) {
-                // should this be response.close(); now?
-                // httpPost.releaseConnection();
-            // }
 
             // We set httpPost to null to prevent the connection from being closed again by an accidental
             // second call to close()
