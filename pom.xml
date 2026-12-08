@@ -178,7 +178,6 @@
 
     <modules>
         <module>ews-api</module>
-        <module>ews-client-apache4</module> <!-- old client as built by microsoft, depends on Apache HTTP Client 4.x -->
         <module>ews-client-java</module>
         <module>ews-client-apache5</module>
 
