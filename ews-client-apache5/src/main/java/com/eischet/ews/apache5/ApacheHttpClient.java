@@ -254,6 +254,23 @@ public class ApacheHttpClient implements ExchangeHttpClient {
         }
 
         /**
+         * Aborts this request if its execution is still in flight, tearing down the underlying
+         * connection instead of consuming the response body. Unlike close(), this is safe for
+         * hanging/streaming requests whose response never ends. Idempotent: the reader thread
+         * blocked on the stream gets an IOException and disconnect handling is guarded by the
+         * isConnected check in HangingServiceRequestBase.
+         */
+        @Override
+        public void abort() throws IOException {
+            if (httpPost != null) {
+                httpPost.abort();
+            }
+            if (response != null) {
+                response.close();
+            }
+        }
+
+        /**
          * Prepares the request by setting appropriate headers, authentication, timeouts, etc.
          */
         @Override
