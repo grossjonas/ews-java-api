@@ -1,0 +1,93 @@
+# Design Decisions
+
+Architecture decisions and deliberate omissions recorded for this fork.
+Each decision documents its background so it does not have to be re-litigated later.
+
+## D1: Cookie processing for 401 challenges is deliberately NOT ported to apache5
+
+**Date:** 2026-12-08 · **Status:** accepted
+
+### Decision
+
+The class `CookieProcessingTargetAuthenticationStrategy` from `ews-client-apache4` is **deliberately not**
+ported to `ews-client-apache5`. The commented-out code block including the TODO in
+`ews-client-apache5/ApacheHttpClient.java` (`//TODO: seems to be missing .setTargetAuthenticationStrategy(...)`)
+is **not an open work item** — it can be removed at leisure.
+
+### Background
+
+The strategy processes `Set-Cookie` headers that the server sends along with **401 authentication challenges**.
+That violates the RFCs, but was required for Microsoft TMG/ISA load balancers, which send a 401 with a fresh
+cookie after 5 minutes of inactivity (source: class comment in apache4: "often necessary to ensure good load
+balancing behaviour (e.g., TMG server requires it …)").
+
+### Rationale
+
+1. TMG/ISA frontends for Exchange are practically extinct; modern setups (Exchange 2016+ directly or common
+   load balancers) do not send cookies in 401 challenges.
+2. The Apache 5 standard handles cookies regularly via the context's `CookieStore`; the special case only
+   affects a legacy pattern.
+3. Less special-case code = less maintenance, and the HC5 port stays closer to upstream.
+
+### If the assumption changes
+
+The symptom of missing cookie-on-401 handling would be **authentication loops despite correct credentials**
+(401 → retry → 401 again, because the cookie set by the load balancer is not sent back). In that case, rebuild
+the strategy as an HC5 `AuthenticationStrategy` and reverse this decision.
+
+## D2: The new timeout model of Apache HttpClient 5 is adopted (no socketTimeout replacement)
+
+**Date:** 2026-12-08 · **Status:** accepted
+
+### Decision
+
+HC4 set `connectTimeout` + `connectionRequestTimeout` + **`socketTimeout`** (maximum silence between two
+bytes). HC5 replaces `socketTimeout` with **`responseTimeout`** — there is no byte-idle timeout anymore.
+The apache5 port is left as is; the new model is not artificially rebuilt.
+
+### Rationale
+
+1. For EWS, the loss of the byte-idle timeout is arguably **beneficial**: streaming subscriptions
+   (`HangingServiceRequestBase`) and long-lived hanging requests are no longer killed by an
+   inactivity timeout.
+2. For normal requests, `responseTimeout` covers the practically relevant waiting time.
+3. Re-engineering the old model on top of HC5 would be special-case code without a recognizable benefit.
+
+### To verify (small follow-up task)
+
+The exact HC5 semantics of `responseTimeout` (only until response headers, or until the complete response
+body?) should be verified during the Apache4→5 reconciliation against a real hanging request (streaming
+subscription). If `responseTimeout` also affects the body stream, `createPoolingRequest()` would need an
+explicit `Timeout.ZERO_MILLISECONDS` (infinite).
+
+### If the assumption changes
+
+Symptom: hanging subscription connections drop after ~X seconds of silence, or normal requests hang forever
+when the peer stalls mid-transfer. In that case, set an appropriate timeout per request type (HC5 allows
+finer-grained control than HC4).
+
+## D3: close() in the apache5 client restores the missing releaseConnection via abort() + response.close()
+
+**Date:** 2026-12-09 · **Status:** accepted
+
+### Decision
+
+`HttpClientWebRequest.close()` in `ews-client-apache5` now handles the "response present, but without an
+entity" case like the apache4 client: an execution that may still be in flight is aborted via
+`httpPost.abort()`, and an entity-less response is closed via `response.close()`, returning the connection
+to the pool. The open author comment ("should this be response.close(); now?") is thereby answered:
+`releaseConnection()` no longer exists in HC5; `abort()` + `response.close()` is the functional equivalent.
+
+### Background
+
+The main path (`response != null && entity != null` → `EntityUtils.consume(...)`) was already identical in
+both modules. The gap was only in the fallback: HC4 called `httpPost.releaseConnection()`, HC5 did nothing.
+When an in-flight execution is aborted (e.g. `execute()` throws mid-transfer), HC5 would otherwise only have
+released the connection at the connection manager's TTL timeout.
+
+### Out of scope of this decision
+
+`HangingServiceRequestBase.disconnect()` (module `ews-api`) calls `response.close()` on a never-ending
+streaming stream — `EntityUtils.consume()` on the main path can block forever there (in both modules).
+That is a separate problem and needs its own solution (e.g. abort-based disconnecting instead of body
+consumption).
