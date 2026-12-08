@@ -92,18 +92,8 @@ public class ApacheHttpClient implements ExchangeHttpClient {
         Registry<ConnectionSocketFactory> registry = createConnectionSocketFactoryRegistry();
         HttpClientConnectionManager httpConnectionManager = new BasicHttpClientConnectionManager(registry);
 
-
-
-        // what do we do with this?
-        // AuthenticationStrategy authStrategy = new CookieProcessingTargetAuthenticationStrategy();
-
         httpClient = HttpClients.custom()
-
                 .setConnectionManager(httpConnectionManager)
-
-
-                //TODO: seems to be missing .setTargetAuthenticationStrategy(authStrategy)
-                .setDefaultCookieStore(new BasicCookieStore())
                 .build();
     }
 
@@ -112,20 +102,9 @@ public class ApacheHttpClient implements ExchangeHttpClient {
         PoolingHttpClientConnectionManager httpConnectionManager = new PoolingHttpClientConnectionManager(registry);
         httpConnectionManager.setMaxTotal(maximumPoolingConnections);
         httpConnectionManager.setDefaultMaxPerRoute(maximumPoolingConnections);
-        // AuthenticationStrategy authStrategy = new CookieProcessingTargetAuthenticationStrategy();
-        CookieStore cookieStore = new BasicCookieStore();
 
         httpPoolingClient = HttpClients.custom()
                 .setConnectionManager(httpConnectionManager)
-                // .setTargetAuthenticationStrategy(authStrategy)
-                .setDefaultCookieStore(cookieStore)
-
-                /* maybe adjust timeouts here, too:
-                .setDefaultRequestConfig(RequestConfig.custom()
-                        .setCookieSpec(CookieSpecs.STANDARD)
-                        .build())
-
-                 */
                 .build();
     }
 
@@ -165,8 +144,12 @@ public class ApacheHttpClient implements ExchangeHttpClient {
     }
 
     /**
-     * (Re)initializes the HttpContext object. This removes any existing state (mainly cookies). Use an own
-     * cookie store, instead of the httpClient's global store, so cookies get reset on reinitialization
+     * Initializes the HttpContext object with its own CookieStore.
+     * <p>
+     * A cookie store set on the context always overrides the client's default store, so this context
+     * store is the only live one. It is created once per client and is never reset during its
+     * lifetime (a reset on credential changes is a known missing feature, see the TODOs in
+     * ExchangeServiceBase).
      */
     private void initializeHttpContext() {
         CookieStore cookieStore = new BasicCookieStore();
