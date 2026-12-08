@@ -39,6 +39,18 @@ public interface ExchangeHttpClient extends Closeable {
 
         void close() throws IOException;
 
+        /**
+         * Aborts this request if its execution is still in flight, tearing down the underlying
+         * connection instead of consuming the response body. Unlike {@link #close()}, this is
+         * safe for hanging/streaming requests whose response never ends: close() would block
+         * forever waiting for an end of stream that never comes.
+         * <p>
+         * Implementations must be idempotent.
+         */
+        default void abort() throws IOException {
+            throw new UnsupportedOperationException("abort is not supported by this HTTP client");
+        }
+
         OutputStream getOutputStream() throws EWSHttpException;
 
         int executeRequest() throws IOException, EWSHttpException;

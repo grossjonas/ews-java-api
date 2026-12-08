@@ -91,3 +91,37 @@ released the connection at the connection manager's TTL timeout.
 streaming stream — `EntityUtils.consume()` on the main path can block forever there (in both modules).
 That is a separate problem and needs its own solution (e.g. abort-based disconnecting instead of body
 consumption).
+
+## D4: Hanging requests are disconnected via abort(), not close()
+
+**Date:** 2026-12-09 · **Status:** accepted
+
+### Decision
+
+`ExchangeHttpClient.Request` gains an `abort()` method (default: `UnsupportedOperationException`).
+`HangingServiceRequestBase.disconnect()` (both overloads) calls `response.abort()` instead of
+`response.close()`. The apache5 client implements `abort()` as `httpPost.abort()` + `response.close()`,
+tearing down the connection instead of consuming the response body.
+
+### Background
+
+`close()` on a hanging/streaming request goes through the main path `EntityUtils.consume(...)`, which
+reads the response body until end of stream. A hanging request never reaches end of stream — the server
+holds the connection open — so `disconnect()` blocked forever. This is the flip side of D2: HC5 has no
+byte-idle timeout anymore that could break such a block.
+
+With `abort()`, the in-flight execution is cancelled and the connection is closed; the reader thread
+blocked on the stream gets an `IOException` and ends up in the existing
+`disconnect(HangingRequestDisconnectReason.Exception, ...)` handling, which is guarded by the
+`isConnected` check. `abort()` must be idempotent.
+
+### Scope notes
+
+- Normal (finite) requests keep using `close()`; consuming the body there is correct and returns the
+  connection to the pool.
+- The java.net.http based prototype client (`ews-client-java`) uses synchronous `send()` and cannot
+  cancel an in-flight request; it inherits the throwing default until it is refactored to `sendAsync`.
+- Related verification task (see D2): run a real streaming subscription against Exchange, call
+  `disconnect()` and confirm it returns immediately; while connected, check whether `responseTimeout`
+  affects the subscription's body stream (if so, set `Timeout.ZERO_MILLISECONDS` for
+  `createPoolingRequest()`).

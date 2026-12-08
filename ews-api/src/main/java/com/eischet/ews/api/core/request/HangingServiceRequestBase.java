@@ -265,7 +265,11 @@ public abstract class HangingServiceRequestBase<T> extends ServiceRequestBase<T>
     public void disconnect() {
         synchronized (this) {
             try {
-                response.close();
+                // abort() instead of close(): close() would try to consume the response body,
+                // which never ends for hanging/streaming requests and would block forever.
+                // abort() tears down the connection; the reader thread blocked on the stream
+                // then gets an IOException and ends up in disconnect(reason, exception).
+                response.abort();
             } catch (IOException ignored) {
             }
             this.disconnect(HangingRequestDisconnectReason.UserInitiated, null);
@@ -281,7 +285,8 @@ public abstract class HangingServiceRequestBase<T> extends ServiceRequestBase<T>
     public void disconnect(HangingRequestDisconnectReason reason, Exception exception) {
         if (this.isConnected()) {
             try {
-                response.close();
+                // See disconnect(): abort(), not close(), to avoid blocking on the endless stream.
+                response.abort();
             } catch (IOException ignored) {
             }
             this.internalOnDisconnect(reason, exception);
