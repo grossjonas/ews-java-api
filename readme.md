@@ -54,8 +54,7 @@ Thanks to Microsoft for releasing this code under the MIT license!
 The original code was split into a number of packages:
 
 * `ews-api` contains most of the original code, but no HTTP client, which needs to be created before using the ExchangeService.
-* `ews-client-apache4` contains the original, Apache HTTP Components 4.x based client only.
-* `ews-client-apache5` contains a new client based on Apache HTTP Components 5.x.
+* `ews-client-apache5` contains the client based on Apache HTTP Components 5.x (the former 4.x based client was removed; see "What to use" below).
 * `ews-client-java` contains a new client based on Java's built-in HTTP client (which does not actually work right now because of NTLM issues)
 
 Since XML (javax.xml) has been removed from Java, I've added a dependency on `jakarta.xml.bind:jakarta.xml.bind-api:3.0.1`
@@ -91,7 +90,9 @@ If your Exchange system does have the Graph API, i.e. you're in a hybrid or clou
 This is the wrong project in this case, and you'll need a different client, e.g. https://github.com/microsoftgraph/msgraph-sdk-java
 
 If you don't mind using the old Apache HTTP Components 4.x, you can use the original Microsoft package instead of this.
-They do have *known security issues*, though, that the Apache Team has fixed in version 5.x.
+They do have *known security issues*, though, that the Apache Team has fixed in version 5.x. The 4.x based client
+(`ews-client-apache4`) has been removed from this fork, because Apache HTTP Components 4.x is end-of-life and keeping
+both clients in sync doubled the maintenance effort for no functional gain.
 
 Otherwise, use the `ews-client-apache5` package. 
 
