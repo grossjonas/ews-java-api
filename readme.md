@@ -1,5 +1,29 @@
 # This is an unofficial fork of Microsoft's EWS-Java-API
 
+## Standalone build
+
+Since v2.3.2 upstream depends on a private parent POM (`com.eischet.root:lib-public`) that is not
+publicly available (the original URL returns HTTP 404), this branch ships a recreated copy of that
+parent in `build-parent/pom.xml`. The root POM resolves it via `<relativePath>`, so the build never
+touches a repository for the parent. It provides the Java 17 compiler configuration that the
+private parent used to contribute (compiler configuration, the `revision` property and the
+flatten plugin that resolves `${revision}` in installed POMs); all other configuration lives in
+the root POM itself, as upstream. The private `repo.srv.eischet.net` repositories have been
+removed from the POMs; all dependencies resolve from Maven Central. The module POMs remain
+byte-identical to upstream.
+
+Build with:
+
+```
+mvn install
+```
+
+Note: if you change the coordinates in `build-parent/pom.xml`, update the `<parent>` block of the
+root `pom.xml` to match. `build-parent/` is deliberately **not** listed as a `<module>` (a parent
+cannot be a module of the project that inherits from it).
+
+Use the `ews-client-apache5` module (Apache HTTP Components 5.x); see "What to use" below.
+
 ## Why:
 
 Microsoft has stopped working on the EWS-Java-API, as announced July 19th 2018. There's a new "Graph" API to replace it.
