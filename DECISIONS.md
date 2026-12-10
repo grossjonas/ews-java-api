@@ -125,3 +125,39 @@ blocked on the stream gets an `IOException` and ends up in the existing
   `disconnect()` and confirm it returns immediately; while connected, check whether `responseTimeout`
   affects the subscription's body stream (if so, set `Timeout.ZERO_MILLISECONDS` for
   `createPoolingRequest()`).
+
+## D5: NTLM in the java.net.http client is implemented with the jcifs-ng engine
+
+**Date:** 2026-12-09 · **Status:** accepted (prototype)
+
+### Decision
+
+`ews-client-java` implements NTLM (v2) authentication using the jcifs-ng engine
+(`eu.agno3.jcifs:jcifs-ng`, `jcifs.smb.NtlmContext`): `executeRequestWithNtlm()` runs the three
+handshake legs (plain request → Type 1 negotiate → Type 3 authenticate) against the 401 challenges.
+Credentials with a **non-empty domain** activate NTLM; without a domain, or with
+`setUseNtlm(false)`, the client falls back to Basic.
+
+### Background
+
+`java.net.http.HttpClient` supports NTLM natively only on Windows and only with transparent
+credentials of the logged-in user — explicit `DOMAIN\user` + password is impossible. The jcifs-ng
+engine provides the Type 1/2/3 message handling; the glue code re-sends the request with the
+`Authorization: NTLM <token>` header per leg.
+
+### Caveats
+
+1. **Connection affinity:** NTLM legs must run on the same keep-alive connection. The JDK client
+   offers no explicit connection pinning; the implementation reuses a single shared
+   `HttpClient` instance (per `JavaClient`), relying on the connection pool returning the same
+   connection for the consecutive legs. Redirects are disabled for that client, since a redirect
+   between legs would break authentication.
+2. **Legacy protocol:** Microsoft is phasing NTLM out (deprecated in Apache HttpClient 5.3.1 as
+   well). Treat this as legacy support; production clients should prefer `ews-client-apache5`.
+3. **Prototype scope:** the client still buffers responses as `String` and does not support gzip;
+   `abort()` inherits the throwing interface default (see D4).
+
+### If the assumption changes
+
+If jcifs-ng causes licensing or dependency issues, the NTLM engine could be replaced by a minimal
+in-repo NTLMv2 message implementation, at the cost of significantly more code to maintain.

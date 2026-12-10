@@ -37,12 +37,24 @@ import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
+import jcifs.CIFSContext;
+import jcifs.CIFSException;
+import jcifs.config.PropertyConfiguration;
+import jcifs.context.BaseContext;
+import jcifs.smb.NtlmContext;
+import jcifs.smb.NtlmPasswordAuthenticator;
+import jcifs.smb.SmbException;
+
 /**
  * Exchange Client using Java's built-in HTTP client.
+ *
+ * Supports Basic authentication and NTLM(v2) authentication (via the jcifs-ng engine).
+ * The response body is currently buffered as a String, and gzip encoding is not supported.
  *
  * TODO: this class is not yet complete.
  */
@@ -56,6 +68,75 @@ public class JavaClient implements ExchangeHttpClient {
     private int proxyPort = 8080;
 
     private CopyOnWriteArrayList<String> cookies = null;
+
+    /**
+     * A single HttpClient instance reused across requests. NTLM requires all three handshake
+     * legs to run on the same (keep-alive) connection; reusing one client keeps the JDK's
+     * connection pool handing back the same connection for the consecutive legs.
+     */
+    private volatile HttpClient sharedClient;
+
+    private Duration connectionTimeout = Duration.ofSeconds(30);
+
+    /** jcifs-ng configuration context, created lazily. */
+    private CIFSContext cifsContext;
+
+    public JavaClient connectionTimeout(final Duration connectionTimeout) {
+        this.connectionTimeout = connectionTimeout;
+        return this;
+    }
+
+    /**
+     * Returns the shared HttpClient, creating it on first use. Note that redirects are
+     * disabled: a redirect between NTLM handshake legs would break the authentication.
+     */
+    protected HttpClient getSharedClient() {
+        HttpClient result = sharedClient;
+        if (result == null) {
+            synchronized (this) {
+                result = sharedClient;
+                if (result == null) {
+                    final HttpClient.Builder builder = HttpClient.newBuilder()
+                            .connectTimeout(connectionTimeout)
+                            .followRedirects(HttpClient.Redirect.NEVER);
+                    if (proxyHost != null && !proxyHost.isBlank()) {
+                        builder.proxy(ProxySelector.of(new InetSocketAddress(proxyHost, proxyPort)));
+                    }
+                    if (insecure) {
+                        try {
+                            System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
+                            builder.sslContext(BlindSSLSocketFactory.getSSLContext());
+                        } catch (final Exception e) {
+                            log.log(Level.SEVERE, "FAILED to create an 'insecure' HTTP client!", e);
+                        }
+                    }
+                    result = builder.build();
+                    sharedClient = result;
+                }
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Returns the jcifs-ng context, creating it on first use.
+     */
+    private CIFSContext getCifsContext() {
+        CIFSContext result = cifsContext;
+        if (result == null) {
+            synchronized (this) {
+                if (cifsContext == null) {
+                    try {
+                        cifsContext = new BaseContext(new PropertyConfiguration(new Properties()));
+                    } catch (final CIFSException e) {
+                        throw new IllegalStateException("cannot initialize the jcifs-ng configuration", e);
+                    }
+                }
+                result = cifsContext;
+            }
+        }
+        return result;
+    }
 
     public JavaClient allowCookies() {
         cookies = new CopyOnWriteArrayList<>();
@@ -120,8 +201,9 @@ public class JavaClient implements ExchangeHttpClient {
     public void close() throws IOException {
     }
 
-    // TODO: this could maybe help --> https://github.com/codelibs/jcifs/blob/master/src/main/java/jcifs/http/NtlmHttpURLConnection.java
-    // yes, it's "broken by design", as they say, but it's our reality, too ;-)
+    // NTLM is implemented with the jcifs-ng engine (jcifs.smb.NtlmContext); see
+    // executeRequestWithNtlm(). Yes, NTLM is "broken by design", as they say, but it's our
+    // reality, too ;-)
 
     protected class JavaRequest extends RequestFields {
 
@@ -163,7 +245,9 @@ public class JavaClient implements ExchangeHttpClient {
                 setHeader("Accept-Encoding", "gzip,deflate");
             }
 
-            if (authHeaderContents != null && !useNtlm) {
+            // The Basic header is only sent when NTLM is not actually in effect:
+            // NTLM uses its own handshake legs instead of a static header.
+            if (authHeaderContents != null && !isNtlmActive()) {
                 setHeader(authHeaderName, authHeaderContents);
             }
 
@@ -193,51 +277,25 @@ public class JavaClient implements ExchangeHttpClient {
             return post;
         }
 
+        /**
+         * NTLM is in effect when enabled and a domain was configured: NTLMv2 needs
+         * DOMAIN\user. Without a domain, authentication falls back to Basic.
+         */
+        private boolean isNtlmActive() {
+            return useNtlm && domain != null && !domain.isBlank()
+                    && username != null && !username.isEmpty();
+        }
+
         @Override
         public int executeRequest() throws IOException, EWSHttpException {
             if (debugLogging) {
-                log.info("----- POSTing to " + getUrl() + " -----");
+                log.info("----- POSTing to " + getUrl() + " -----" + (isNtlmActive() ? " (NTLM)" : ""));
             }
             try {
-                final HttpRequest.Builder builder = HttpRequest
-                        .newBuilder(getUrl().toURI())
-                        .timeout(Duration.ofMillis(getTimeout()))
-                        .POST(HttpRequest.BodyPublishers.ofByteArray(post.toByteArray()));
-                for (Map.Entry<String, String> entry : getHttpHeaders().entrySet()) {
-                    String key = entry.getKey();
-                    String value = entry.getValue();
-                    if (debugLogging) {
-                        log.info("HTTP header: " + key + ": " + value);
-                    }
-                    builder.header(key, value);
+                if (isNtlmActive()) {
+                    return executeRequestWithNtlm();
                 }
-                if (cookies != null) {
-                    for (final String cookie : cookies) {
-                        if (debugLogging) {
-                            log.info("Cookie: " + cookie);
-                        }
-                        builder.header("Cookie", cookie);
-                    }
-                }
-                final HttpRequest request = builder.build();
-
-                if (debugLogging) {
-                    log.info("POST BODY: " + post);
-                }
-                response = buildClient().send(request, HttpResponse.BodyHandlers.ofString());
-                setResponseCode(response.statusCode());
-                setResponseContentType(response.headers().firstValue("Content-Type").orElse(null));
-                setResponseText(response.body());
-                setContentEncoding(response.headers().firstValue("Content-Encoding").orElse(null));
-                if (cookies != null) {
-                    cookies.addAll(response.headers().allValues("Set-Cookie"));
-                }
-                if (debugLogging) {
-                    log.info("Response: " + response.statusCode() + " " + response.body());
-                } else {
-                    log.fine("Response: " + response.statusCode());
-                }
-                return response.statusCode();
+                return executeRequestOnce(buildClient(), buildRequestBuilder(null));
             } catch (URISyntaxException e) {
                 throw new EWSHttpException("invalid request URI: " + getUrl(), e);
             } catch (InterruptedException e) {
@@ -246,8 +304,140 @@ public class JavaClient implements ExchangeHttpClient {
             }
         }
 
+        /**
+         * Runs the request with NTLM (v2) authentication using the jcifs-ng engine.
+         * The handshake has up to three legs, all of which must run on the same
+         * (keep-alive) connection - hence the shared HttpClient:
+         *
+         * 1. plain request, expecting a 401 that advertises NTLM
+         * 2. request with the Type 1 (negotiate) message, expecting a 401 with the Type 2 challenge
+         * 3. request with the Type 3 (authenticate) message, expecting the real response
+         */
+        private int executeRequestWithNtlm() throws IOException, InterruptedException, EWSHttpException {
+            final NtlmContext ntlmContext = new NtlmContext(
+                    getCifsContext().withCredentials(new NtlmPasswordAuthenticator(domain, username, password)),
+                    false);
+            try {
+                // Leg 1: unauthenticated request, expect 401 + NTLM advertisement
+                int code = executeRequestOnce(getSharedClient(), buildRequestBuilder(null));
+                if (code != 401 || !serverOffersNtlm()) {
+                    return code;
+                }
+
+                // Leg 2: Type 1 (negotiate) message
+                final byte[] type1 = ntlmContext.initSecContext(new byte[0], 0, 0);
+                code = executeRequestOnce(getSharedClient(), buildRequestBuilder(encodeNtlmToken(type1)));
+                if (code != 401) {
+                    return code;
+                }
+
+                // Leg 3: answer the Type 2 (challenge) message with the Type 3 (authenticate) message
+                final String type2Token = extractNtlmChallengeToken();
+                if (type2Token == null) {
+                    return code;
+                }
+                final byte[] type2 = Base64.getMimeDecoder().decode(type2Token);
+                final byte[] type3 = ntlmContext.initSecContext(type2, 0, type2.length);
+                return executeRequestOnce(getSharedClient(), buildRequestBuilder(encodeNtlmToken(type3)));
+            } catch (final SmbException e) {
+                throw new EWSHttpException("NTLM authentication failed: " + e.getMessage(), e);
+            }
+        }
+
+        private String encodeNtlmToken(final byte[] token) {
+            return Base64.getEncoder().encodeToString(token);
+        }
+
+        /**
+         * Checks the WWW-Authenticate headers of the last response for an NTLM offer,
+         * e.g. "Negotiate, NTLM" or "NTLM <base64 token>".
+         */
+        private boolean serverOffersNtlm() {
+            for (final String value : response.headers().allValues("WWW-Authenticate")) {
+                for (final String part : value.split(",")) {
+                    final String scheme = part.trim();
+                    if (scheme.equalsIgnoreCase("NTLM")
+                            || (scheme.length() > 5 && scheme.regionMatches(true, 0, "NTLM ", 0, 5))) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Extracts the base64 payload of an "NTLM <base64>" WWW-Authenticate header
+         * (the Type 2 challenge message), or null if the response carries none.
+         */
+        private String extractNtlmChallengeToken() {
+            for (final String value : response.headers().allValues("WWW-Authenticate")) {
+                for (final String part : value.split(",")) {
+                    final String scheme = part.trim();
+                    if (scheme.length() > 5 && scheme.regionMatches(true, 0, "NTLM ", 0, 5)) {
+                        return scheme.substring(5).trim();
+                    }
+                }
+            }
+            return null;
+        }
+
+        private HttpRequest.Builder buildRequestBuilder(final String ntlmToken) throws URISyntaxException {
+            final HttpRequest.Builder builder = HttpRequest
+                    .newBuilder(getUrl().toURI())
+                    .timeout(Duration.ofMillis(getTimeout()))
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(post.toByteArray()));
+            for (Map.Entry<String, String> entry : getHttpHeaders().entrySet()) {
+                String key = entry.getKey();
+                String value = entry.getValue();
+                if (debugLogging) {
+                    log.info("HTTP header: " + key + ": " + value);
+                }
+                builder.header(key, value);
+            }
+            if (ntlmToken != null) {
+                if (debugLogging) {
+                    log.info("NTLM token (" + ntlmToken.length() + " chars)");
+                }
+                builder.header(authHeaderName, "NTLM " + ntlmToken);
+            }
+            if (cookies != null) {
+                for (final String cookie : cookies) {
+                    if (debugLogging) {
+                        log.info("Cookie: " + cookie);
+                    }
+                    builder.header("Cookie", cookie);
+                }
+            }
+            return builder;
+        }
+
+        private int executeRequestOnce(final HttpClient client, final HttpRequest.Builder builder)
+                throws IOException, InterruptedException, EWSHttpException {
+            final HttpRequest request = builder.build();
+
+            if (debugLogging) {
+                log.info("POST BODY: " + post);
+            }
+            response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            setResponseCode(response.statusCode());
+            setResponseContentType(response.headers().firstValue("Content-Type").orElse(null));
+            setResponseText(response.body());
+            setContentEncoding(response.headers().firstValue("Content-Encoding").orElse(null));
+            if (cookies != null) {
+                cookies.addAll(response.headers().allValues("Set-Cookie"));
+            }
+            if (debugLogging) {
+                log.info("Response: " + response.statusCode() + " " + response.body());
+            } else {
+                log.fine("Response: " + response.statusCode());
+            }
+            return response.statusCode();
+        }
+
         private HttpClient buildClient() {
-            // TODO: this should be moved to JavaClient level and reused, but the timeouts are currently stored at Request level...
+            // Note: the NTLM path uses the shared client (see getSharedClient), because all
+            // handshake legs must run on the same connection. This per-request client stays
+            // for the plain/Basic path.
             try {
                 if (insecure) {
                     // They'll eventually go around to fixing this in the JDK, I hope...
