@@ -17,6 +17,13 @@
             <artifactId>ews-api</artifactId>
             <version>${revision}</version>
         </dependency>
+        <!-- NTLM engine (Type 1/2/3 message handling, NTLMv2) for the java.net.http client,
+             which only supports NTLM natively on Windows with transparent credentials. -->
+        <dependency>
+            <groupId>eu.agno3.jcifs</groupId>
+            <artifactId>jcifs-ng</artifactId>
+            <version>2.1.10</version>
+        </dependency>
     </dependencies>
 
 

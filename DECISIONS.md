@@ -125,3 +125,73 @@ blocked on the stream gets an `IOException` and ends up in the existing
   `disconnect()` and confirm it returns immediately; while connected, check whether `responseTimeout`
   affects the subscription's body stream (if so, set `Timeout.ZERO_MILLISECONDS` for
   `createPoolingRequest()`).
+
+## D5: NTLM in the java.net.http client is implemented with the jcifs-ng engine
+
+**Date:** 2026-12-09 · **Status:** accepted (prototype)
+
+### Decision
+
+`ews-client-java` implements NTLM (v2) authentication using the jcifs-ng engine
+(`eu.agno3.jcifs:jcifs-ng`, `jcifs.smb.NtlmContext`): `executeRequestWithNtlm()` runs the three
+handshake legs (plain request → Type 1 negotiate → Type 3 authenticate) against the 401 challenges.
+Credentials with a **non-empty domain** activate NTLM; without a domain, or with
+`setUseNtlm(false)`, the client falls back to Basic.
+
+### Background
+
+`java.net.http.HttpClient` supports NTLM natively only on Windows and only with transparent
+credentials of the logged-in user — explicit `DOMAIN\user` + password is impossible. The jcifs-ng
+engine provides the Type 1/2/3 message handling; the glue code re-sends the request with the
+`Authorization: NTLM <token>` header per leg.
+
+### Caveats
+
+1. **Connection affinity:** NTLM legs must run on the same keep-alive connection. The JDK client
+   offers no explicit connection pinning; the implementation reuses a single shared
+   `HttpClient` instance (per `JavaClient`), relying on the connection pool returning the same
+   connection for the consecutive legs. Redirects are disabled for that client, since a redirect
+   between legs would break authentication.
+2. **Legacy protocol:** Microsoft is phasing NTLM out (deprecated in Apache HttpClient 5.3.1 as
+   well). Treat this as legacy support; production clients should prefer `ews-client-apache5`.
+3. **Prototype scope:** the client still buffers responses as `String` and does not support gzip;
+   `abort()` inherits the throwing interface default (see D4).
+
+### If the assumption changes
+
+If jcifs-ng causes licensing or dependency issues, the NTLM engine could be replaced by a minimal
+in-repo NTLMv2 message implementation, at the cost of significantly more code to maintain.
+
+## D6: TLS in the java.net.http client is strict by configuration, not lenient by default
+
+**Date:** 2026-12-09 · **Status:** accepted (prototype)
+
+### Decision
+
+`JavaClient` accepts an explicit `SSLContext` (`sslContext(...)`) and offers convenience methods
+`trustPemFile(Path)` / `trustPem(String)` that build a context whose **only** trust anchors are the
+certificates in the given PEM (company CA or the Exchange server certificate for direct trust).
+Validation then runs through the standard `TrustManagerFactory` - strict chain validation plus the
+JDK's always-on hostname verification. No lenient shortcuts are involved.
+
+### Precedence
+
+1. configured `SSLContext` (strict, only the given PEM's anchors) - a warning is logged if
+   `ignoreSecurityErrors()` is also set, because the strict context then wins;
+2. insecure mode (trust everything, JVM-wide hostname verification disabled) - development only;
+3. no configuration - the JVM default trust store applies.
+
+### Scope notes
+
+- This deliberately does **not** use the lenient single-certificate shortcut of
+  `EwsX509TrustManager` that the Apache clients inherit from upstream.
+- The equivalent change for `ews-client-apache5` (replacing the default `NoopHostnameVerifier`
+  and the single-certificate shortcut) is a separate, still open item.
+
+### Builder forces the decision
+
+`JavaClient.builder().build(Tls)` takes the TLS decision as a **required** argument - there is no
+no-arg `build()`. The decision set is a sealed interface (`JavaClient.Tls`): `trustPemFile`,
+`trustPem`, `sslContext`, `insecure`, `systemDefault`. PEM-based decisions are parsed at build
+time, so an invalid PEM fails fast instead of on first request. The pre-existing fluent setters
+on `JavaClient` remain for compatibility; new code should go through the builder.
