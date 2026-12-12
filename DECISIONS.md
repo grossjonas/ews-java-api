@@ -187,3 +187,11 @@ JDK's always-on hostname verification. No lenient shortcuts are involved.
   `EwsX509TrustManager` that the Apache clients inherit from upstream.
 - The equivalent change for `ews-client-apache5` (replacing the default `NoopHostnameVerifier`
   and the single-certificate shortcut) is a separate, still open item.
+
+### Builder forces the decision
+
+`JavaClient.builder().build(Tls)` takes the TLS decision as a **required** argument - there is no
+no-arg `build()`. The decision set is a sealed interface (`JavaClient.Tls`): `trustPemFile`,
+`trustPem`, `sslContext`, `insecure`, `systemDefault`. PEM-based decisions are parsed at build
+time, so an invalid PEM fails fast instead of on first request. The pre-existing fluent setters
+on `JavaClient` remain for compatibility; new code should go through the builder.

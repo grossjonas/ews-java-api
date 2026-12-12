@@ -72,6 +72,125 @@ public class JavaClient implements ExchangeHttpClient {
 
     private static final Logger log = Logger.getLogger(JavaClient.class.getCanonicalName());
 
+    /**
+     * Returns a builder whose {@code build(Tls)} <b>requires</b> an explicit TLS decision:
+     * there is no way to construct a client without choosing one of the {@link Tls} options.
+     */
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    /**
+     * The mandatory TLS decision when building a {@link JavaClient} via {@link Builder#build(Tls)}.
+     * Sealed on purpose: the set of possible decisions is closed and each one is explicit.
+     */
+    public sealed interface Tls {
+
+        /** Strictly trust exactly the certificate(s) in the given PEM file (company CA or
+         *  server certificate); strict chain + hostname validation against nothing else. */
+        static Tls trustPemFile(final Path pemFile) {
+            return new PemFile(pemFile);
+        }
+
+        /** Same as {@link #trustPemFile(Path)}, with the PEM contents given directly. */
+        static Tls trustPem(final String pemContents) {
+            return new Pem(pemContents);
+        }
+
+        /** Use the given, fully custom SSLContext. */
+        static Tls sslContext(final SSLContext sslContext) {
+            return new Context(sslContext);
+        }
+
+        /** Trust everything, hostname verification disabled. Development only. */
+        static Tls insecure() {
+            return new Insecure();
+        }
+
+        /** Use the JVM default trust store (strict, standard validation). */
+        static Tls systemDefault() {
+            return new SystemDefault();
+        }
+
+        record PemFile(Path pemFile) implements Tls {
+            public PemFile {
+                java.util.Objects.requireNonNull(pemFile, "pemFile");
+            }
+        }
+
+        record Pem(String pemContents) implements Tls {
+            public Pem {
+                java.util.Objects.requireNonNull(pemContents, "pemContents");
+            }
+        }
+
+        record Context(SSLContext sslContext) implements Tls {
+            public Context {
+                java.util.Objects.requireNonNull(sslContext, "sslContext");
+            }
+        }
+
+        record Insecure() implements Tls {}
+
+        record SystemDefault() implements Tls {}
+    }
+
+    /**
+     * Builder for {@link JavaClient}. The TLS decision is not part of the fluent chain but
+     * a required argument of {@link #build(Tls)} - a client cannot be built without one.
+     */
+    public static final class Builder {
+
+        private final JavaClient client = new JavaClient();
+
+        private Builder() {
+        }
+
+        public Builder allowCookies() {
+            client.allowCookies();
+            return this;
+        }
+
+        public Builder debugLogging() {
+            client.enableDebugLogging();
+            return this;
+        }
+
+        public Builder proxy(final String proxyHost, final int proxyPort) {
+            client.proxy(proxyHost, proxyPort);
+            return this;
+        }
+
+        public Builder connectionTimeout(final Duration connectionTimeout) {
+            client.connectionTimeout(connectionTimeout);
+            return this;
+        }
+
+        public Builder httpClient(final HttpClient httpClient) {
+            client.httpClient(httpClient);
+            return this;
+        }
+
+        /**
+         * Builds the client, applying the mandatory TLS decision. PEM-based decisions are
+         * parsed right here, so an invalid PEM fails fast at build time, not on first use.
+         */
+        public JavaClient build(final Tls tls) {
+            if (tls instanceof Tls.PemFile pemFile) {
+                client.trustPemFile(pemFile.pemFile());
+            } else if (tls instanceof Tls.Pem pem) {
+                client.trustPem(pem.pemContents());
+            } else if (tls instanceof Tls.Context context) {
+                client.sslContext(context.sslContext());
+            } else if (tls instanceof Tls.Insecure) {
+                client.ignoreSecurityErrors();
+            } else if (tls instanceof Tls.SystemDefault) {
+                // nothing to configure - the JVM default trust store applies
+            }
+            return client;
+        }
+    }
+
     private boolean insecure;
     private boolean debugLogging;
     private String proxyHost;
