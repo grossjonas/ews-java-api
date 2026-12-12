@@ -70,9 +70,10 @@ public class JavaClient implements ExchangeHttpClient {
     private CopyOnWriteArrayList<String> cookies = null;
 
     /**
-     * A single HttpClient instance reused across requests. NTLM requires all three handshake
-     * legs to run on the same (keep-alive) connection; reusing one client keeps the JDK's
-     * connection pool handing back the same connection for the consecutive legs.
+     * A single HttpClient instance, either injected via {@link #httpClient(HttpClient)} or
+     * lazily built on first NTLM use. NTLM requires all three handshake legs to run on the
+     * same (keep-alive) connection; reusing one client keeps the JDK's connection pool
+     * handing back the same connection for the consecutive legs.
      */
     private volatile HttpClient sharedClient;
 
@@ -81,41 +82,52 @@ public class JavaClient implements ExchangeHttpClient {
     /** jcifs-ng configuration context, created lazily. */
     private CIFSContext cifsContext;
 
+    /**
+     * Injects a pre-built HttpClient (composition over inheritance). Useful for tests and for
+     * custom TLS/proxy/executor setups. The injected client is used for the NTLM handshake legs
+     * and for all subsequent plain requests; a redirect policy that does not follow redirects
+     * is strongly recommended, since a redirect between NTLM legs breaks authentication.
+     */
+    public JavaClient httpClient(final HttpClient httpClient) {
+        this.sharedClient = httpClient;
+        return this;
+    }
+
     public JavaClient connectionTimeout(final Duration connectionTimeout) {
         this.connectionTimeout = connectionTimeout;
         return this;
     }
 
     /**
-     * Returns the shared HttpClient, creating it on first use. Note that redirects are
-     * disabled: a redirect between NTLM handshake legs would break the authentication.
+     * Returns the shared HttpClient, using the injected one if present and otherwise
+     * creating one on first use. Note that the lazily built client does not follow
+     * redirects: a redirect between NTLM handshake legs would break the authentication.
      */
-    protected HttpClient getSharedClient() {
-        HttpClient result = sharedClient;
-        if (result == null) {
-            synchronized (this) {
-                result = sharedClient;
-                if (result == null) {
-                    final HttpClient.Builder builder = HttpClient.newBuilder()
-                            .connectTimeout(connectionTimeout)
-                            .followRedirects(HttpClient.Redirect.NEVER);
-                    if (proxyHost != null && !proxyHost.isBlank()) {
-                        builder.proxy(ProxySelector.of(new InetSocketAddress(proxyHost, proxyPort)));
-                    }
-                    if (insecure) {
-                        try {
-                            System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
-                            builder.sslContext(BlindSSLSocketFactory.getSSLContext());
-                        } catch (final Exception e) {
-                            log.log(Level.SEVERE, "FAILED to create an 'insecure' HTTP client!", e);
-                        }
-                    }
-                    result = builder.build();
-                    sharedClient = result;
-                }
-            }
+    private HttpClient getSharedClient() {
+        final HttpClient injected = sharedClient;
+        if (injected != null) {
+            return injected;
         }
-        return result;
+        synchronized (this) {
+            if (sharedClient == null) {
+                final HttpClient.Builder builder = HttpClient.newBuilder()
+                        .connectTimeout(connectionTimeout)
+                        .followRedirects(HttpClient.Redirect.NEVER);
+                if (proxyHost != null && !proxyHost.isBlank()) {
+                    builder.proxy(ProxySelector.of(new InetSocketAddress(proxyHost, proxyPort)));
+                }
+                if (insecure) {
+                    try {
+                        System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
+                        builder.sslContext(BlindSSLSocketFactory.getSSLContext());
+                    } catch (final Exception e) {
+                        log.log(Level.SEVERE, "FAILED to create an 'insecure' HTTP client!", e);
+                    }
+                }
+                sharedClient = builder.build();
+            }
+            return sharedClient;
+        }
     }
 
     /**
@@ -295,7 +307,9 @@ public class JavaClient implements ExchangeHttpClient {
                 if (isNtlmActive()) {
                     return executeRequestWithNtlm();
                 }
-                return executeRequestOnce(buildClient(), buildRequestBuilder(null));
+                // use the injected shared client if present, otherwise build a per-request client
+                final HttpClient injected = sharedClient;
+                return executeRequestOnce(injected != null ? injected : buildClient(), buildRequestBuilder(null));
             } catch (URISyntaxException e) {
                 throw new EWSHttpException("invalid request URI: " + getUrl(), e);
             } catch (InterruptedException e) {
