@@ -33,6 +33,13 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.Base64;
@@ -41,6 +48,9 @@ import java.util.Properties;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
 
 import jcifs.CIFSContext;
 import jcifs.CIFSException;
@@ -77,6 +87,13 @@ public class JavaClient implements ExchangeHttpClient {
      */
     private volatile HttpClient sharedClient;
 
+    /**
+     * Explicit TLS configuration. When set, it is used for all HTTPS connections instead of
+     * the JVM default trust store or the insecure (trust-everything) mode. Build it with
+     * {@link #trustPemFile(Path)} / {@link #trustPem(String)} or pass your own.
+     */
+    private SSLContext sslContext;
+
     private Duration connectionTimeout = Duration.ofSeconds(30);
 
     /** jcifs-ng configuration context, created lazily. */
@@ -91,6 +108,79 @@ public class JavaClient implements ExchangeHttpClient {
     public JavaClient httpClient(final HttpClient httpClient) {
         this.sharedClient = httpClient;
         return this;
+    }
+
+    /**
+     * Uses the given SSLContext for all HTTPS connections. The client then validates
+     * server certificates strictly (chain and hostname) against the trust material of
+     * this context - and nothing else. Note that java.net.http always performs strict
+     * hostname verification; a context built from a PEM only needs to contain the trust
+     * anchors (CA certificate or the server certificate itself for direct trust).
+     */
+    public JavaClient sslContext(final SSLContext sslContext) {
+        this.sslContext = sslContext;
+        return this;
+    }
+
+    /**
+     * Trusts exactly the certificate(s) contained in the given PEM file (e.g. the company
+     * CA certificate or the Exchange server certificate) and nothing else: certificates are
+     * validated strictly against these anchors, including hostname verification. Replaces
+     * the JVM default trust store.
+     *
+     * @throws IllegalArgumentException if the file cannot be read or contains no certificates
+     */
+    public JavaClient trustPemFile(final Path pemFile) {
+        try (final InputStream in = Files.newInputStream(pemFile)) {
+            this.sslContext = buildSslContextFromPem(in);
+        } catch (final IOException | GeneralSecurityException e) {
+            throw new IllegalArgumentException("cannot build an SSLContext from PEM file " + pemFile, e);
+        }
+        return this;
+    }
+
+    /**
+     * Same as {@link #trustPemFile(Path)}, but takes the PEM contents directly (e.g. an
+     * embedded company CA certificate).
+     *
+     * @throws IllegalArgumentException if the PEM contains no certificates
+     */
+    public JavaClient trustPem(final String pemContents) {
+        try {
+            this.sslContext = buildSslContextFromPem(
+                    new ByteArrayInputStream(pemContents.getBytes(StandardCharsets.UTF_8)));
+        } catch (final IOException | GeneralSecurityException e) {
+            throw new IllegalArgumentException("cannot build an SSLContext from the given PEM", e);
+        }
+        return this;
+    }
+
+    /**
+     * Builds an SSLContext whose only trust anchors are the certificates in the given PEM
+     * stream (one or more "-----BEGIN CERTIFICATE-----" blocks). Validation then uses the
+     * standard TrustManagerFactory, i.e. strict chain validation against exactly those
+     * anchors - deliberately NOT the lenient single-certificate shortcut of
+     * {@code EwsX509TrustManager} used by the Apache clients.
+     */
+    private static SSLContext buildSslContextFromPem(final InputStream pem)
+            throws IOException, GeneralSecurityException {
+        final CertificateFactory certificateFactory = CertificateFactory.getInstance("X.509");
+        final KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
+        trustStore.load(null, null);
+        int index = 0;
+        for (final Certificate certificate : certificateFactory.generateCertificates(pem)) {
+            trustStore.setCertificateEntry("ews-pem-" + index, certificate);
+            index++;
+        }
+        if (index == 0) {
+            throw new IllegalArgumentException("the given PEM contains no certificates");
+        }
+        final TrustManagerFactory trustManagerFactory =
+                TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        trustManagerFactory.init(trustStore);
+        final SSLContext context = SSLContext.getInstance("TLS");
+        context.init(null, trustManagerFactory.getTrustManagers(), new SecureRandom());
+        return context;
     }
 
     public JavaClient connectionTimeout(final Duration connectionTimeout) {
@@ -116,14 +206,7 @@ public class JavaClient implements ExchangeHttpClient {
                 if (proxyHost != null && !proxyHost.isBlank()) {
                     builder.proxy(ProxySelector.of(new InetSocketAddress(proxyHost, proxyPort)));
                 }
-                if (insecure) {
-                    try {
-                        System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
-                        builder.sslContext(BlindSSLSocketFactory.getSSLContext());
-                    } catch (final Exception e) {
-                        log.log(Level.SEVERE, "FAILED to create an 'insecure' HTTP client!", e);
-                    }
-                }
+                applySslContext(builder);
                 sharedClient = builder.build();
             }
             return sharedClient;
@@ -148,6 +231,32 @@ public class JavaClient implements ExchangeHttpClient {
             }
         }
         return result;
+    }
+
+    /**
+     * Configures TLS on the builder in this order of precedence:
+     * 1. an explicitly configured SSLContext (e.g. from a PEM) - strict validation
+     *    against exactly its trust anchors;
+     * 2. insecure mode (trust everything, JVM-wide hostname verification disabled) -
+     *    for development only;
+     * 3. nothing - the JVM default trust store applies.
+     */
+    private void applySslContext(final HttpClient.Builder builder) {
+        if (sslContext != null) {
+            if (insecure) {
+                log.warning("sslContext is configured; ignoring ignoreSecurityErrors()");
+            }
+            builder.sslContext(sslContext);
+        } else if (insecure) {
+            try {
+                // They'll eventually go around to fixing this in the JDK, I hope...
+                // https://stackoverflow.com/questions/52988677/allow-insecure-https-connection-for-java-jdk-11-httpclient
+                System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
+                builder.sslContext(BlindSSLSocketFactory.getSSLContext());
+            } catch (final Exception e) {
+                log.log(Level.SEVERE, "FAILED to create an 'insecure' HTTP client!", e);
+            }
+        }
     }
 
     public JavaClient allowCookies() {
@@ -452,17 +561,9 @@ public class JavaClient implements ExchangeHttpClient {
             // Note: the NTLM path uses the shared client (see getSharedClient), because all
             // handshake legs must run on the same connection. This per-request client stays
             // for the plain/Basic path.
-            try {
-                if (insecure) {
-                    // They'll eventually go around to fixing this in the JDK, I hope...
-                    // https://stackoverflow.com/questions/52988677/allow-insecure-https-connection-for-java-jdk-11-httpclient
-                    System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
-                    return configure(HttpClient.newBuilder().sslContext(BlindSSLSocketFactory.getSSLContext())).build();
-                }
-            } catch (Exception e) {
-                log.log(Level.SEVERE, "FAILED to create an 'insecure' HTTP client!", e);
-            }
-            return configure(HttpClient.newBuilder()).build();
+            final HttpClient.Builder builder = HttpClient.newBuilder();
+            applySslContext(builder);
+            return configure(builder).build();
         }
 
 

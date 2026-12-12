@@ -161,3 +161,29 @@ engine provides the Type 1/2/3 message handling; the glue code re-sends the requ
 
 If jcifs-ng causes licensing or dependency issues, the NTLM engine could be replaced by a minimal
 in-repo NTLMv2 message implementation, at the cost of significantly more code to maintain.
+
+## D6: TLS in the java.net.http client is strict by configuration, not lenient by default
+
+**Date:** 2026-12-09 · **Status:** accepted (prototype)
+
+### Decision
+
+`JavaClient` accepts an explicit `SSLContext` (`sslContext(...)`) and offers convenience methods
+`trustPemFile(Path)` / `trustPem(String)` that build a context whose **only** trust anchors are the
+certificates in the given PEM (company CA or the Exchange server certificate for direct trust).
+Validation then runs through the standard `TrustManagerFactory` - strict chain validation plus the
+JDK's always-on hostname verification. No lenient shortcuts are involved.
+
+### Precedence
+
+1. configured `SSLContext` (strict, only the given PEM's anchors) - a warning is logged if
+   `ignoreSecurityErrors()` is also set, because the strict context then wins;
+2. insecure mode (trust everything, JVM-wide hostname verification disabled) - development only;
+3. no configuration - the JVM default trust store applies.
+
+### Scope notes
+
+- This deliberately does **not** use the lenient single-certificate shortcut of
+  `EwsX509TrustManager` that the Apache clients inherit from upstream.
+- The equivalent change for `ews-client-apache5` (replacing the default `NoopHostnameVerifier`
+  and the single-certificate shortcut) is a separate, still open item.
