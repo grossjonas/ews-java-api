@@ -42,6 +42,7 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CancellationException;
@@ -835,6 +836,35 @@ public class JavaClient implements ExchangeHttpClient {
                 throw new EWSHttpException("Connection not established");
             }
             return response.body();
+        }
+
+        /**
+         * Reads a single response header from the actual HTTP response. This overrides the
+         * RequestFields default, which wrongly returns REQUEST headers (it reads the
+         * httpHeaders map) - without this override, Autodiscover's redirect handling
+         * ("Location" header) and capability checks read the wrong message entirely.
+         */
+        @Override
+        public String getResponseHeaderField(final String headerName) throws EWSHttpException {
+            if (response == null) {
+                throw new EWSHttpException("Connection not established");
+            }
+            // HttpHeaders lookups are case-insensitive, matching the Apache clients
+            return response.headers().firstValue(headerName).orElse(null);
+        }
+
+        /**
+         * Returns all response headers of the actual HTTP response (multiple values of the
+         * same header joined with commas, like the Apache clients do).
+         */
+        @Override
+        public Map<String, String> getResponseHeaders() throws EWSHttpException {
+            if (response == null) {
+                throw new EWSHttpException("Connection not established");
+            }
+            final Map<String, String> map = new HashMap<>();
+            response.headers().map().forEach((name, values) -> map.put(name, String.join(", ", values)));
+            return map;
         }
 
         /**
