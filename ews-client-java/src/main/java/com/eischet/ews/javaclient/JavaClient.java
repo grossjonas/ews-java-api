@@ -41,7 +41,6 @@ import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
-import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Properties;
@@ -221,6 +220,12 @@ public class JavaClient implements ExchangeHttpClient {
      */
     private volatile CookieHandler cookieHandler = null;
 
+    /** Shared client with redirects disabled (NTLM path and plain path by default). */
+    private volatile HttpClient clientNeverRedirects;
+
+    /** Shared client with redirects enabled (plain path when allowAutoRedirect is set). */
+    private volatile HttpClient clientAlwaysRedirects;
+
     /**
      * A single HttpClient instance, either injected via {@link #httpClient(HttpClient)} or
      * lazily built on first NTLM use. NTLM requires all three handshake legs to run on the
@@ -331,28 +336,47 @@ public class JavaClient implements ExchangeHttpClient {
     }
 
     /**
-     * Returns the shared HttpClient, using the injected one if present and otherwise
-     * creating one on first use. Note that the lazily built client does not follow
-     * redirects: a redirect between NTLM handshake legs would break the authentication.
+     * Returns a shared HttpClient for the given redirect mode, creating it on first use,
+     * or the injected one (see {@link #httpClient(HttpClient)}) if present.
+     *
+     * <p>The cached clients differ only in {@code followRedirects} - the one per-request
+     * setting that {@code java.net.http} only supports per-client and that must be
+     * honoured ({@code allowAutoRedirect}). Everything else that used to differ per
+     * request is gone on purpose: credentials are sent pre-emptively as a Basic header
+     * (no client-level {@code Authenticator} needed) and NTLM runs its own handshake and
+     * therefore always uses the redirects-disabled client - a redirect between NTLM
+     * handshake legs would break the authentication. Sharing clients instead of building
+     * one per request keeps the connection pool (and its TLS handshakes) reusable.
      */
-    private HttpClient getSharedClient() {
+    private HttpClient getSharedClient(final boolean allowRedirects) {
         final HttpClient injected = sharedClient;
         if (injected != null) {
             return injected;
         }
+        final HttpClient cached = allowRedirects ? clientAlwaysRedirects : clientNeverRedirects;
+        if (cached != null) {
+            return cached;
+        }
         synchronized (this) {
-            if (sharedClient == null) {
+            HttpClient client = allowRedirects ? clientAlwaysRedirects : clientNeverRedirects;
+            if (client == null) {
                 final HttpClient.Builder builder = HttpClient.newBuilder()
                         .connectTimeout(connectionTimeout)
-                        .followRedirects(HttpClient.Redirect.NEVER);
+                        .followRedirects(allowRedirects
+                                ? HttpClient.Redirect.ALWAYS : HttpClient.Redirect.NEVER);
                 if (proxyHost != null && !proxyHost.isBlank()) {
                     builder.proxy(ProxySelector.of(new InetSocketAddress(proxyHost, proxyPort)));
                 }
                 applySslContext(builder);
                 applyCookieHandler(builder);
-                sharedClient = builder.build();
+                client = builder.build();
+                if (allowRedirects) {
+                    clientAlwaysRedirects = client;
+                } else {
+                    clientNeverRedirects = client;
+                }
             }
-            return sharedClient;
+            return client;
         }
     }
 
@@ -603,9 +627,13 @@ public class JavaClient implements ExchangeHttpClient {
                 if (isNtlmActive()) {
                     return executeRequestWithNtlm();
                 }
-                // use the injected shared client if present, otherwise build a per-request client
+                // use the injected shared client if present, otherwise the shared client for
+                // this request's redirect mode - shared, so connections get reused instead of
+                // a new client (new connection pool, new TLS handshake) per request
                 final HttpClient injected = sharedClient;
-                return executeRequestOnce(injected != null ? injected : buildClient(), buildRequestBuilder(null));
+                return executeRequestOnce(
+                        injected != null ? injected : getSharedClient(isAllowAutoRedirect()),
+                        buildRequestBuilder(null));
             } catch (URISyntaxException e) {
                 throw new EWSHttpException("invalid request URI: " + getUrl(), e);
             } catch (InterruptedException e) {
@@ -629,7 +657,7 @@ public class JavaClient implements ExchangeHttpClient {
                     false);
             try {
                 // Leg 1: unauthenticated request, expect 401 + NTLM advertisement
-                int code = executeRequestOnce(getSharedClient(), buildRequestBuilder(null));
+                int code = executeRequestOnce(getSharedClient(false), buildRequestBuilder(null));
                 if (code != 401 || !serverOffersNtlm()) {
                     return code;
                 }
@@ -637,7 +665,7 @@ public class JavaClient implements ExchangeHttpClient {
 
                 // Leg 2: Type 1 (negotiate) message
                 final byte[] type1 = ntlmContext.initSecContext(new byte[0], 0, 0);
-                code = executeRequestOnce(getSharedClient(), buildRequestBuilder(encodeNtlmToken(type1)));
+                code = executeRequestOnce(getSharedClient(false), buildRequestBuilder(encodeNtlmToken(type1)));
                 if (code != 401) {
                     return code;
                 }
@@ -650,7 +678,7 @@ public class JavaClient implements ExchangeHttpClient {
                 }
                 final byte[] type2 = Base64.getMimeDecoder().decode(type2Token);
                 final byte[] type3 = ntlmContext.initSecContext(type2, 0, type2.length);
-                return executeRequestOnce(getSharedClient(), buildRequestBuilder(encodeNtlmToken(type3)));
+                return executeRequestOnce(getSharedClient(false), buildRequestBuilder(encodeNtlmToken(type3)));
             } catch (final SmbException e) {
                 throw new EWSHttpException("NTLM authentication failed: " + e.getMessage(), e);
             }
@@ -782,17 +810,6 @@ public class JavaClient implements ExchangeHttpClient {
             return response.statusCode();
         }
 
-        private HttpClient buildClient() {
-            // Note: the NTLM path uses the shared client (see getSharedClient), because all
-            // handshake legs must run on the same connection. This per-request client stays
-            // for the plain/Basic path.
-            final HttpClient.Builder builder = HttpClient.newBuilder();
-            applySslContext(builder);
-            applyCookieHandler(builder);
-            return configure(builder).build();
-        }
-
-
         @Override
         public InputStream getInputStream() throws EWSHttpException, IOException {
             if (response == null) {
@@ -831,23 +848,6 @@ public class JavaClient implements ExchangeHttpClient {
                 // and unblocks any reader thread with an IOException
                 current.body().close();
             }
-        }
-
-        private HttpClient.Builder configure(final HttpClient.Builder builder) {
-            if (proxyHost != null && !proxyHost.isBlank()) {
-                builder.proxy(ProxySelector.of(new InetSocketAddress(getProxyHost(), getProxyPort())));
-            }
-
-
-            builder.authenticator(new Authenticator() {
-                @Override
-                protected PasswordAuthentication getPasswordAuthentication() {
-                    return new PasswordAuthentication(username, password.toCharArray());
-                }
-            });
-            return builder
-                    .followRedirects(isAllowAutoRedirect() ? HttpClient.Redirect.ALWAYS : HttpClient.Redirect.NEVER)
-                    .connectTimeout(Duration.of(getTimeout(), ChronoUnit.MILLIS));
         }
 
     }
