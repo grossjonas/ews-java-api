@@ -107,7 +107,19 @@ public class JavaClient implements ExchangeHttpClient {
             return new Context(sslContext);
         }
 
-        /** Trust everything, hostname verification disabled. Development only. */
+        /**
+         * Trust everything, certificate and hostname verification disabled.
+         * Development only.
+         *
+         * <p><b>Warning - JVM-wide side effect:</b> the JDK's {@code java.net.http}
+         * client has no per-client hostname verifier, so disabling hostname verification
+         * requires setting the system property
+         * {@code jdk.internal.httpclient.disableHostnameVerification} - which is global
+         * and affects <b>every</b> {@code HttpClient} in the process, including ones
+         * created by other libraries. Never use this in production or in a process that
+         * makes HTTPS calls to anything other than your development Exchange.
+         * Prefer {@link #trustPemFile(Path)} / {@link #trustPem(String)} instead.
+         */
         static Tls insecure() {
             return new Insecure();
         }
@@ -391,7 +403,10 @@ public class JavaClient implements ExchangeHttpClient {
             builder.sslContext(sslContext);
         } else if (insecure) {
             try {
-                // They'll eventually go around to fixing this in the JDK, I hope...
+                // Deliberate, documented JVM-wide side effect (see Tls.insecure()): the JDK
+                // java.net.http client has no per-client hostname verifier, so disabling it
+                // can only be done via this global system property. It affects EVERY
+                // HttpClient in this process, not just ours. Development only!
                 // https://stackoverflow.com/questions/52988677/allow-insecure-https-connection-for-java-jdk-11-httpclient
                 System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
                 builder.sslContext(BlindSSLSocketFactory.getSSLContext());
@@ -412,6 +427,12 @@ public class JavaClient implements ExchangeHttpClient {
         return this;
     }
 
+    /**
+     * Enables insecure mode (trust everything, hostname verification disabled).
+     * Development only - and see {@link Tls#insecure()} for the JVM-wide side effect:
+     * the required system property is global and affects every HttpClient in the
+     * process. Prefer a PEM trust anchor ({@link #trustPemFile(Path)}) instead.
+     */
     public JavaClient ignoreSecurityErrors() {
         setInsecure(true);
         return this;

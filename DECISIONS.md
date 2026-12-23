@@ -188,6 +188,21 @@ JDK's always-on hostname verification. No lenient shortcuts are involved.
 - The equivalent change for `ews-client-apache5` (replacing the default `NoopHostnameVerifier`
   and the single-certificate shortcut) is a separate, still open item.
 
+### Insecure mode is a documented, JVM-global side effect (accepted)
+
+The JDK `java.net.http` client has **no per-client hostname verifier**. Disabling hostname
+verification therefore requires setting the system property
+`jdk.internal.httpclient.disableHostnameVerification`, which the JDK reads globally: it affects
+every `HttpClient` in the process, including those created by other libraries. Removing this hack
+entirely is not possible without removing insecure mode itself, so we keep it and document it
+(warning in the Javadoc of `Tls.insecure()` and `ignoreSecurityErrors()`). Consequences:
+
+- insecure mode is for **development only**, never for production or any process that makes
+  other HTTPS calls;
+- the `Tls` decision API makes the safe alternatives first-class: `trustPemFile` / `trustPem`
+  (company CA or direct server trust) cover the legitimate self-signed-certificate use cases
+  with strict validation.
+
 ### Builder forces the decision
 
 `JavaClient.builder().build(Tls)` takes the TLS decision as a **required** argument - there is no
