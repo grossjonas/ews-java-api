@@ -210,3 +210,40 @@ no-arg `build()`. The decision set is a sealed interface (`JavaClient.Tls`): `tr
 `trustPem`, `sslContext`, `insecure`, `systemDefault`. PEM-based decisions are parsed at build
 time, so an invalid PEM fails fast instead of on first request. The pre-existing fluent setters
 on `JavaClient` remain for compatibility; new code should go through the builder.
+
+## D7: The JavaClient defaults to HTTP/1.1; HTTP/2 is an explicit opt-in with warnings
+
+**Date:** 2026-12-09 · **Status:** accepted (prototype)
+
+### Decision
+
+The `JavaClient`'s shared clients are built with `version(HTTP_1_1)` by default. HTTP/2 is
+available as an explicit opt-in (`http2()` on the fluent setter and on the builder), which
+logs a WARN message and is documented with the risks below.
+
+### Rationale
+
+HTTP/2 offers no measurable benefit for EWS traffic (serial SOAP request/response patterns;
+HPACK header compression is noise next to kilobyte-to-megabyte SOAP bodies), but carries
+real risks:
+
+- **NTLM connection affinity:** NTLM is connection-bound, and IIS associates the
+  authentication state with the connection. Over HTTP/2 the JDK client multiplexes
+  concurrent requests onto one connection, so an unauthenticated stream can land on the
+  connection that is mid-NTLM-handshake and be rejected. Over HTTP/1.1 the connection
+  doing the handshake cannot be shared, which is why the Apache clients (1.1-only) are
+  safe by construction.
+- **Streaming subscriptions:** a 30-minute chunked GetStreamingEvents response over h2
+  shares the connection's flow-control windows with other streams - untested against
+  Exchange/IIS.
+- **Non-transferable debugging:** Microsoft's EWS support and this library's Apache
+  clients are HTTP/1.1; a diverging wire protocol makes debugging results
+  (Wireshark, IIS logs) incomparable.
+
+### Scope
+
+- The pin applies to the lazily built shared clients; an injected `HttpClient` keeps the
+  version its creator chose.
+- IIS 10+ technically negotiates h2 over ALPN, so without the pin a JDK client may
+  silently use h2 against Exchange - the pin makes the wire behavior explicit and
+  identical to the Apache clients.

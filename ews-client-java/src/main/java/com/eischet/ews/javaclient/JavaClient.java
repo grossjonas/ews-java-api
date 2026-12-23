@@ -193,6 +193,15 @@ public class JavaClient implements ExchangeHttpClient {
             return this;
         }
 
+        /**
+         * Opts in to HTTP/2 for the shared clients - not recommended, see
+         * {@link JavaClient#http2()} for the risks. Default stays HTTP/1.1.
+         */
+        public Builder http2() {
+            client.http2();
+            return this;
+        }
+
         public Builder httpClient(final HttpClient httpClient) {
             client.httpClient(httpClient);
             return this;
@@ -254,6 +263,13 @@ public class JavaClient implements ExchangeHttpClient {
      * {@link #trustPemFile(Path)} / {@link #trustPem(String)} or pass your own.
      */
     private SSLContext sslContext;
+
+    /**
+     * HTTP version for the lazily built shared clients. Defaults to HTTP/1.1 on purpose
+     * (see {@link #http2()} and DECISIONS.md D7): it is what the Exchange clients and the
+     * Apache clients use, and it guarantees NTLM connection affinity.
+     */
+    private HttpClient.Version httpVersion = HttpClient.Version.HTTP_1_1;
 
     private Duration connectionTimeout = Duration.ofSeconds(30);
 
@@ -381,6 +397,36 @@ public class JavaClient implements ExchangeHttpClient {
     }
 
     /**
+     * Opts in to HTTP/2 for the shared clients. <b>Default is HTTP/1.1</b> (as used by the
+     * Apache clients and by the EWS protocol as documented/tested by Microsoft).
+     *
+     * <p><b>Warning - why this is not the default:</b> HTTP/2 brings no measurable benefit
+     * for EWS (serial SOAP request/response patterns; header compression is noise next to
+     * the SOAP bodies), but carries real risks:
+     * <ul>
+     *   <li><b>NTLM connection affinity:</b> NTLM is connection-bound. Over HTTP/2 the JDK
+     *       client multiplexes concurrent requests onto ONE connection - an unauthenticated
+     *       stream can end up on the same connection that is mid-NTLM-handshake, and IIS
+     *       may reject it. Over HTTP/1.1 this cannot happen: the connection doing the
+     *       handshake cannot be shared.</li>
+     *   <li><b>Streaming subscriptions (GetStreamingEvents):</b> a 30-minute chunked
+     *       response over h2 shares the connection's flow-control windows with other
+     *       streams - untested against Exchange/IIS.</li>
+     *   <li><b>Untested wire protocol:</b> Microsoft's EWS support and this library's
+     *       Apache clients are HTTP/1.1; diverging makes debugging results
+     *       non-transferable.</li>
+     * </ul>
+     * A WARN message is logged when this is enabled.
+     */
+    public JavaClient http2() {
+        httpVersion = HttpClient.Version.HTTP_2;
+        log.warning("HTTP/2 enabled for this JavaClient: untested against EWS/Exchange and "
+                + "risky for NTLM connection affinity under concurrent requests. "
+                + "HTTP/1.1 is the default; see the http2() Javadoc.");
+        return this;
+    }
+
+    /**
      * Returns a shared HttpClient for the given redirect mode, creating it on first use,
      * or the injected one (see {@link #httpClient(HttpClient)}) if present.
      *
@@ -406,6 +452,7 @@ public class JavaClient implements ExchangeHttpClient {
             HttpClient client = allowRedirects ? clientAlwaysRedirects : clientNeverRedirects;
             if (client == null) {
                 final HttpClient.Builder builder = HttpClient.newBuilder()
+                        .version(httpVersion)
                         .connectTimeout(connectionTimeout)
                         .followRedirects(allowRedirects
                                 ? HttpClient.Redirect.ALWAYS : HttpClient.Redirect.NEVER);
