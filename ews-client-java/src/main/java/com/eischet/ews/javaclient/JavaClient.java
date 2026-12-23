@@ -45,6 +45,9 @@ import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -63,7 +66,10 @@ import jcifs.smb.SmbException;
  * Exchange Client using Java's built-in HTTP client.
  *
  * Supports Basic authentication and NTLM(v2) authentication (via the jcifs-ng engine).
- * The response body is currently buffered as a String, and gzip encoding is not supported.
+ * Response bodies are streamed, not buffered: getInputStream() hands out the live
+ * response stream, which also makes hanging/streaming requests (GetStreamingEvents)
+ * work, provided abort() is used to disconnect them. Gzip/deflate responses are
+ * decoded by the API layer wrapping this stream according to Content-Encoding.
  *
  * TODO: this class is not yet complete.
  */
@@ -457,7 +463,12 @@ public class JavaClient implements ExchangeHttpClient {
 
     @Override
     public Request createPoolingRequest() {
-        return new JavaRequest();
+        // Pooling requests serve hanging/streaming subscriptions (GetStreamingEvents):
+        // their single response may stay open for up to 30 minutes, so no request
+        // timeout must be attached (see JavaRequest.pooling).
+        final JavaRequest request = new JavaRequest();
+        request.pooling = true;
+        return request;
     }
 
     @Override
@@ -471,7 +482,12 @@ public class JavaClient implements ExchangeHttpClient {
     protected class JavaRequest extends RequestFields {
 
         private final ByteArrayOutputStream post = new ByteArrayOutputStream();
-        private HttpResponse<String> response;
+        /** The live response; the body is streamed, never buffered (see getInputStream). */
+        private HttpResponse<InputStream> response;
+        /** The in-flight execution, used by abort() to tear down a running request. */
+        private volatile CompletableFuture<HttpResponse<InputStream>> inFlight;
+        /** Pooling requests (streaming subscriptions) get no request timeout. */
+        private boolean pooling;
         private static final String authHeaderName = "Authorization";
         private String authHeaderContents = null;
         private String username;
@@ -531,8 +547,16 @@ public class JavaClient implements ExchangeHttpClient {
         }
 
 
+        /**
+         * Closes the response body stream. For a fully read response this returns the
+         * connection to the client's pool; for a streaming response it terminates it.
+         */
         @Override
         public void close() throws IOException {
+            final HttpResponse<InputStream> current = response;
+            if (current != null) {
+                current.body().close();
+            }
         }
 
         @Override
@@ -588,6 +612,7 @@ public class JavaClient implements ExchangeHttpClient {
                 if (code != 401 || !serverOffersNtlm()) {
                     return code;
                 }
+                discardResponseBody();
 
                 // Leg 2: Type 1 (negotiate) message
                 final byte[] type1 = ntlmContext.initSecContext(new byte[0], 0, 0);
@@ -595,6 +620,7 @@ public class JavaClient implements ExchangeHttpClient {
                 if (code != 401) {
                     return code;
                 }
+                discardResponseBody();
 
                 // Leg 3: answer the Type 2 (challenge) message with the Type 3 (authenticate) message
                 final String type2Token = extractNtlmChallengeToken();
@@ -611,6 +637,23 @@ public class JavaClient implements ExchangeHttpClient {
 
         private String encodeNtlmToken(final byte[] token) {
             return Base64.getEncoder().encodeToString(token);
+        }
+
+        /**
+         * Discards the current response body by closing its stream. Required between NTLM
+         * handshake legs: with a streaming body handler the connection only becomes reusable
+         * once the previous body has been read or closed - otherwise the next leg would run
+         * on a NEW connection and NTLM (connection-bound) would fail.
+         */
+        private void discardResponseBody() {
+            final HttpResponse<InputStream> current = response;
+            if (current != null) {
+                try {
+                    current.body().close();
+                } catch (final IOException e) {
+                    log.fine("closing the intermediate NTLM response body failed: " + e);
+                }
+            }
         }
 
         /**
@@ -649,8 +692,13 @@ public class JavaClient implements ExchangeHttpClient {
         private HttpRequest.Builder buildRequestBuilder(final String ntlmToken) throws URISyntaxException {
             final HttpRequest.Builder builder = HttpRequest
                     .newBuilder(getUrl().toURI())
-                    .timeout(Duration.ofMillis(getTimeout()))
                     .POST(HttpRequest.BodyPublishers.ofByteArray(post.toByteArray()));
+            // Note on the request timeout: with a streaming body handler it only covers
+            // the time until the response HEADERS arrive, not the (potentially endless)
+            // body reading afterwards. Pooling/streaming requests get none at all.
+            if (!pooling) {
+                builder.timeout(Duration.ofMillis(getTimeout()));
+            }
             for (Map.Entry<String, String> entry : getHttpHeaders().entrySet()) {
                 String key = entry.getKey();
                 String value = entry.getValue();
@@ -677,14 +725,36 @@ public class JavaClient implements ExchangeHttpClient {
             if (debugLogging) {
                 log.info("POST BODY: " + post);
             }
-            response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            // sendAsync + ofInputStream: the future completes as soon as the response HEADERS
+            // have arrived and the body is handed over as a live stream. This is what makes
+            // hanging/streaming requests (GetStreamingEvents) work at all: a blocking send()
+            // with a String body handler would never return, because the server keeps the
+            // chunked response open for up to 30 minutes.
+            inFlight = client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
+            try {
+                response = inFlight.get();
+            } catch (final ExecutionException e) {
+                // unwrap: callers expect the plain IOException (connect errors, timeouts, ...)
+                final Throwable cause = e.getCause() != null ? e.getCause() : e;
+                if (cause instanceof IOException) {
+                    throw (IOException) cause;
+                }
+                throw new IOException(cause);
+            } catch (final CancellationException e) {
+                // abort() was called while we were still waiting for the headers
+                throw new IOException("request aborted", e);
+            }
             setResponseCode(response.statusCode());
             setResponseContentType(response.headers().firstValue("Content-Type").orElse(null));
-            setResponseText(response.body());
             setContentEncoding(response.headers().firstValue("Content-Encoding").orElse(null));
+            // Note: the response body is NOT buffered here any more. getInputStream() hands out
+            // the live stream, and gzip/deflate responses are decoded by the API layer
+            // (ServiceRequestBase) wrapping that stream according to Content-Encoding.
+            // getResponseText() therefore stays empty (like the Apache5 client's reason phrase).
             // Set-Cookie processing happens in the CookieHandler (see allowCookies).
             if (debugLogging) {
-                log.info("Response: " + response.statusCode() + " " + response.body());
+                log.info("Response: " + response.statusCode() + " "
+                        + response.headers().firstValue("Content-Type").orElse("") + " (streaming)");
             } else {
                 log.fine("Response: " + response.statusCode());
             }
@@ -704,12 +774,42 @@ public class JavaClient implements ExchangeHttpClient {
 
         @Override
         public InputStream getInputStream() throws EWSHttpException, IOException {
-            return new ByteArrayInputStream(getResponseText().getBytes(StandardCharsets.UTF_8));
+            if (response == null) {
+                throw new EWSHttpException("Connection not established");
+            }
+            // the live, possibly still-open response body; gzip/deflate decoding is done by
+            // the API layer based on the Content-Encoding header
+            return response.body();
         }
 
         @Override
         public InputStream getErrorStream() throws EWSHttpException {
-            return new ByteArrayInputStream(getResponseText().getBytes(StandardCharsets.UTF_8));
+            if (response == null) {
+                throw new EWSHttpException("Connection not established");
+            }
+            return response.body();
+        }
+
+        /**
+         * Aborts this request if its execution is still in flight, tearing down the underlying
+         * connection instead of consuming the response body. Unlike {@link #close()}, this is
+         * safe for hanging/streaming requests whose response never ends. Idempotent: a reader
+         * thread blocked on the stream gets an IOException and disconnect handling is guarded
+         * by the isConnected check in HangingServiceRequestBase.
+         */
+        @Override
+        public void abort() throws IOException {
+            final CompletableFuture<HttpResponse<InputStream>> future = inFlight;
+            if (future != null && !future.isDone()) {
+                // request still waiting for the response headers: cancel it
+                future.cancel(true);
+            }
+            final HttpResponse<InputStream> current = response;
+            if (current != null) {
+                // headers already arrived: closing the body stream tears down the connection
+                // and unblocks any reader thread with an IOException
+                current.body().close();
+            }
         }
 
         private HttpClient.Builder configure(final HttpClient.Builder builder) {
