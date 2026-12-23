@@ -45,7 +45,6 @@ import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Properties;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -196,7 +195,13 @@ public class JavaClient implements ExchangeHttpClient {
     private String proxyHost;
     private int proxyPort = 8080;
 
-    private CopyOnWriteArrayList<String> cookies = null;
+    /**
+     * Optional RFC 6265 cookie handler, enabled via {@link #allowCookies()}. Shared by
+     * the NTLM client and the per-request clients, so cookies survive across requests
+     * (e.g. Exchange load-balancer affinity via X-BEResource). NTLM itself does not
+     * need cookies: it is header- and connection-bound.
+     */
+    private volatile CookieHandler cookieHandler = null;
 
     /**
      * A single HttpClient instance, either injected via {@link #httpClient(HttpClient)} or
@@ -326,9 +331,21 @@ public class JavaClient implements ExchangeHttpClient {
                     builder.proxy(ProxySelector.of(new InetSocketAddress(proxyHost, proxyPort)));
                 }
                 applySslContext(builder);
+                applyCookieHandler(builder);
                 sharedClient = builder.build();
             }
             return sharedClient;
+        }
+    }
+
+    /**
+     * Attaches the shared {@link CookieHandler} (if enabled) to a {@link HttpClient} builder,
+     * so all clients of this JavaClient share one cookie state.
+     */
+    private void applyCookieHandler(final HttpClient.Builder builder) {
+        final CookieHandler handler = cookieHandler;
+        if (handler != null) {
+            builder.cookieHandler(handler);
         }
     }
 
@@ -378,8 +395,14 @@ public class JavaClient implements ExchangeHttpClient {
         }
     }
 
+    /**
+     * Enables cookie handling using a {@link CookieManager} attached to the
+     * {@link HttpClient}s. This gives proper RFC 6265 behaviour (duplicate removal,
+     * expiry, domain/path matching) instead of echoing every Set-Cookie header back
+     * verbatim, which used to make the old cookie list grow without bound.
+     */
     public JavaClient allowCookies() {
-        cookies = new CopyOnWriteArrayList<>();
+        cookieHandler = new CookieManager();
         return this;
     }
 
@@ -498,7 +521,7 @@ public class JavaClient implements ExchangeHttpClient {
             this.username = username;
             this.domain = domain;
             this.password = password;
-            // TODO: other modes of Authentication, actually use Cookies, etc.
+            // TODO: other modes of Authentication (cookies are handled via allowCookies).
             if (username == null || username.isEmpty()) {
                 authHeaderContents = null;
             } else {
@@ -642,14 +665,8 @@ public class JavaClient implements ExchangeHttpClient {
                 }
                 builder.header(authHeaderName, "NTLM " + ntlmToken);
             }
-            if (cookies != null) {
-                for (final String cookie : cookies) {
-                    if (debugLogging) {
-                        log.info("Cookie: " + cookie);
-                    }
-                    builder.header("Cookie", cookie);
-                }
-            }
+            // cookies are handled by the configured CookieHandler (see allowCookies),
+            // not by manual headers - setting them here as well would send duplicates.
             return builder;
         }
 
@@ -665,9 +682,7 @@ public class JavaClient implements ExchangeHttpClient {
             setResponseContentType(response.headers().firstValue("Content-Type").orElse(null));
             setResponseText(response.body());
             setContentEncoding(response.headers().firstValue("Content-Encoding").orElse(null));
-            if (cookies != null) {
-                cookies.addAll(response.headers().allValues("Set-Cookie"));
-            }
+            // Set-Cookie processing happens in the CookieHandler (see allowCookies).
             if (debugLogging) {
                 log.info("Response: " + response.statusCode() + " " + response.body());
             } else {
@@ -682,6 +697,7 @@ public class JavaClient implements ExchangeHttpClient {
             // for the plain/Basic path.
             final HttpClient.Builder builder = HttpClient.newBuilder();
             applySslContext(builder);
+            applyCookieHandler(builder);
             return configure(builder).build();
         }
 
