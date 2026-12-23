@@ -249,8 +249,17 @@ public class JavaClient implements ExchangeHttpClient {
     /**
      * Injects a pre-built HttpClient (composition over inheritance). Useful for tests and for
      * custom TLS/proxy/executor setups. The injected client is used for the NTLM handshake legs
-     * and for all subsequent plain requests; a redirect policy that does not follow redirects
-     * is strongly recommended, since a redirect between NTLM legs breaks authentication.
+     * and for all subsequent plain requests.
+     *
+     * <p><b>The injected client wins for everything</b> - the JavaClient's own fluent settings
+     * are <b>not</b> applied to it (an {@link HttpClient} is immutable after build):
+     * {@code sslContext(...)}/{@code trustPem...}/{@code Tls} (TLS is now your responsibility),
+     * {@code allowCookies()} (set a {@code cookieHandler(...)} yourself if needed),
+     * {@code proxy(...)} and {@code connectionTimeout(...)}. The mandatory
+     * {@code build(Tls)} argument is still required but becomes a no-op declaration.
+     *
+     * <p><b>NTLM requirement:</b> configure {@code followRedirects(Redirect.NEVER)} - a redirect
+     * between NTLM handshake legs would break the authentication.
      */
     public JavaClient httpClient(final HttpClient httpClient) {
         this.sharedClient = httpClient;
