@@ -48,6 +48,11 @@ import java.util.Properties;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -254,6 +259,28 @@ public class JavaClient implements ExchangeHttpClient {
 
     /** jcifs-ng configuration context, created lazily. */
     private CIFSContext cifsContext;
+
+    /**
+     * Shared daemon watchdog for the idle timeouts of response body streams (see
+     * {@link IdleTimeoutInputStream}). One thread per JavaClient instance, created lazily.
+     */
+    private ScheduledExecutorService idleWatchdog;
+
+    /**
+     * Returns the shared idle-timeout watchdog, creating it on first use.
+     */
+    private ScheduledExecutorService getWatchdog() {
+        synchronized (this) {
+            if (idleWatchdog == null) {
+                idleWatchdog = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                    final Thread thread = new Thread(runnable, "ews-java-idle-watchdog");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+            }
+            return idleWatchdog;
+        }
+    }
 
     /**
      * Injects a pre-built HttpClient (composition over inheritance). Useful for tests and for
@@ -580,6 +607,87 @@ public class JavaClient implements ExchangeHttpClient {
     // executeRequestWithNtlm(). Yes, NTLM is "broken by design", as they say, but it's our
     // reality, too ;-)
 
+    /**
+     * Wraps a response body stream with a per-read idle timeout - the JavaClient's
+     * equivalent of Apache5's {@code responseTimeout} (socket {@code SO_TIMEOUT}), which
+     * {@code java.net.http} cannot provide: there is no API to set a read timeout on the
+     * sockets of the JDK client. Without this wrapper, a connection that dies silently
+     * mid-transfer (NAT/firewall dropping state, lost network) blocks a {@code read()}
+     * call forever.
+     *
+     * <p>Semantics mirror {@code SO_TIMEOUT}: the timeout applies to the silence between
+     * two reads, not cumulatively - a stream delivering data can run indefinitely. The
+     * watchdog polls at half the idle timeout, so a stall is detected after 1x to 1.5x
+     * the configured time. When it fires, the underlying stream is closed, which also
+     * unblocks a reader blocked in {@code read()} with an {@link IOException} (same
+     * mechanism as {@link JavaRequest#abort()}).
+     */
+    private static final class IdleTimeoutInputStream extends FilterInputStream {
+
+        private final long idleTimeoutNanos;
+        private final long pollIntervalMillis;
+        private volatile long lastReadNanos;
+        private volatile ScheduledFuture<?> watchdogTask;
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        IdleTimeoutInputStream(final InputStream in, final long idleTimeoutMillis,
+                               final ScheduledExecutorService watchdog) {
+            super(in);
+            this.idleTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(idleTimeoutMillis);
+            this.pollIntervalMillis = Math.max(1, idleTimeoutMillis / 2);
+            this.lastReadNanos = System.nanoTime();
+            this.watchdogTask = watchdog.scheduleWithFixedDelay(
+                    this::checkIdle, pollIntervalMillis, pollIntervalMillis, TimeUnit.MILLISECONDS);
+        }
+
+        private void checkIdle() {
+            if (!closed.get() && System.nanoTime() - lastReadNanos >= idleTimeoutNanos) {
+                closed.set(true);
+                cancelWatchdogTask();
+                try {
+                    in.close();
+                } catch (final IOException e) {
+                    // ignore: the stream is already broken or closed
+                }
+            }
+        }
+
+        private void cancelWatchdogTask() {
+            final ScheduledFuture<?> task = watchdogTask;
+            if (task != null) {
+                task.cancel(false);
+            }
+        }
+
+        /**
+         * Marks "data was requested now", i.e. starts a fresh idle window for this read.
+         * Deliberately BEFORE the read, matching {@code SO_TIMEOUT} semantics: a read that
+         * blocks longer than the idle timeout is interrupted even if data would arrive late.
+         */
+        private void markRead() {
+            lastReadNanos = System.nanoTime();
+        }
+
+        @Override
+        public int read() throws IOException {
+            markRead();
+            return super.read();
+        }
+
+        @Override
+        public int read(final byte[] b, final int off, final int len) throws IOException {
+            markRead();
+            return super.read(b, off, len);
+        }
+
+        @Override
+        public void close() throws IOException {
+            closed.set(true);
+            cancelWatchdogTask();
+            super.close();
+        }
+    }
+
     protected class JavaRequest extends RequestFields {
 
         private final ByteArrayOutputStream post = new ByteArrayOutputStream();
@@ -589,6 +697,8 @@ public class JavaClient implements ExchangeHttpClient {
         private volatile CompletableFuture<HttpResponse<InputStream>> inFlight;
         /** Pooling requests (streaming subscriptions) get no request timeout. */
         private boolean pooling;
+        /** Memoized idle-timeout wrapper around the response body (non-pooling only). */
+        private InputStream bodyStream;
         private static final String authHeaderName = "Authorization";
         private String authHeaderContents = null;
         private String username;
@@ -651,9 +761,23 @@ public class JavaClient implements ExchangeHttpClient {
         /**
          * Closes the response body stream. For a fully read response this returns the
          * connection to the client's pool; for a streaming response it terminates it.
+         * Closes the idle-timeout wrapper when one exists, cancelling its watchdog task.
          */
         @Override
         public void close() throws IOException {
+            closeBody();
+        }
+
+        /**
+         * Closes the response body (the idle-timeout wrapper if one was created, otherwise
+         * the raw stream) and thereby the watchdog task.
+         */
+        private void closeBody() throws IOException {
+            final InputStream stream = bodyStream;
+            if (stream != null) {
+                stream.close();
+                return;
+            }
             final HttpResponse<InputStream> current = response;
             if (current != null) {
                 current.body().close();
@@ -852,6 +976,8 @@ public class JavaClient implements ExchangeHttpClient {
             setResponseCode(response.statusCode());
             setResponseContentType(response.headers().firstValue("Content-Type").orElse(null));
             setContentEncoding(response.headers().firstValue("Content-Encoding").orElse(null));
+            // a new response invalidates any idle-timeout wrapper of a previous one
+            bodyStream = null;
             // Note: the response body is NOT buffered here any more. getInputStream() hands out
             // the live stream, and gzip/deflate responses are decoded by the API layer
             // (ServiceRequestBase) wrapping that stream according to Content-Encoding.
@@ -868,20 +994,40 @@ public class JavaClient implements ExchangeHttpClient {
 
         @Override
         public InputStream getInputStream() throws EWSHttpException, IOException {
-            if (response == null) {
-                throw new EWSHttpException("Connection not established");
-            }
-            // the live, possibly still-open response body; gzip/deflate decoding is done by
-            // the API layer based on the Content-Encoding header
-            return response.body();
+            return getBodyStream();
         }
 
         @Override
         public InputStream getErrorStream() throws EWSHttpException {
+            return getBodyStream();
+        }
+
+        /**
+         * Returns the live, possibly still-open response body; gzip/deflate decoding is done
+         * by the API layer based on the Content-Encoding header.
+         *
+         * <p>For non-pooling requests the stream is wrapped with an idle timeout (the
+         * JavaClient's equivalent of Apache5's responseTimeout), because the request timeout
+         * only covers the headers phase with a streaming body handler. Pooling/streaming
+         * requests are NOT wrapped: their response may legitimately stay silent for long
+         * stretches while waiting for events.
+         */
+        private InputStream getBodyStream() throws EWSHttpException {
             if (response == null) {
                 throw new EWSHttpException("Connection not established");
             }
-            return response.body();
+            final HttpResponse<InputStream> current = response;
+            if (pooling) {
+                return current.body();
+            }
+            InputStream stream = bodyStream;
+            if (stream == null) {
+                // idle timeout defaults to the per-request timeout, like Apache5's
+                // responseTimeout reuses the request config's timeout value
+                stream = bodyStream =
+                        new IdleTimeoutInputStream(current.body(), getTimeout(), getWatchdog());
+            }
+            return stream;
         }
 
         /**
@@ -927,12 +1073,9 @@ public class JavaClient implements ExchangeHttpClient {
                 // request still waiting for the response headers: cancel it
                 future.cancel(true);
             }
-            final HttpResponse<InputStream> current = response;
-            if (current != null) {
-                // headers already arrived: closing the body stream tears down the connection
-                // and unblocks any reader thread with an IOException
-                current.body().close();
-            }
+            // headers already arrived: closing the body stream tears down the connection
+            // and unblocks any reader thread with an IOException
+            closeBody();
         }
 
     }
