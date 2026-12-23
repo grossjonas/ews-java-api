@@ -178,6 +178,11 @@ public class JavaClient implements ExchangeHttpClient {
             return this;
         }
 
+        public Builder proxyCredentials(final String username, final String password) {
+            client.proxyCredentials(username, password);
+            return this;
+        }
+
         public Builder connectionTimeout(final Duration connectionTimeout) {
             client.connectionTimeout(connectionTimeout);
             return this;
@@ -212,6 +217,9 @@ public class JavaClient implements ExchangeHttpClient {
     private boolean debugLogging;
     private String proxyHost;
     private int proxyPort = 8080;
+    /** Optional credentials for an authenticating proxy (HTTP 407), see proxyCredentials. */
+    private String proxyUsername;
+    private String proxyPassword;
 
     /**
      * Optional RFC 6265 cookie handler, enabled via {@link #allowCookies()}. Shared by
@@ -376,6 +384,27 @@ public class JavaClient implements ExchangeHttpClient {
                                 ? HttpClient.Redirect.ALWAYS : HttpClient.Redirect.NEVER);
                 if (proxyHost != null && !proxyHost.isBlank()) {
                     builder.proxy(ProxySelector.of(new InetSocketAddress(proxyHost, proxyPort)));
+                    if (proxyUsername != null) {
+                        // Proxy authentication (HTTP 407, Basic/Digest). The JDK only invokes
+                        // this Authenticator on an auth challenge; the scoping to PROXY-only
+                        // happens inside getPasswordAuthentication() below.
+                        builder.authenticator(new Authenticator() {
+                            @Override
+                            protected PasswordAuthentication getPasswordAuthentication() {
+                                // SCOPE GUARD: answer ONLY proxy challenges (407). For
+                                // origin-server challenges (401) we must return null:
+                                // Exchange-side authentication is handled pre-emptively
+                                // (Basic header) or by the NTLM handshake legs, and answering
+                                // here would send the PROXY credentials to Exchange - the
+                                // exact bug the old, unscoped Authenticator had.
+                                if (getRequestorType() == RequestorType.PROXY) {
+                                    return new PasswordAuthentication(proxyUsername,
+                                            proxyPassword != null ? proxyPassword.toCharArray() : new char[0]);
+                                }
+                                return null;
+                            }
+                        });
+                    }
                 }
                 applySslContext(builder);
                 applyCookieHandler(builder);
@@ -480,6 +509,23 @@ public class JavaClient implements ExchangeHttpClient {
     public JavaClient proxy(final String proxyHost, final int proxyPort) {
         setProxyHost(proxyHost);
         setProxyPort(proxyPort);
+        return this;
+    }
+
+    /**
+     * Credentials for an authenticating proxy (HTTP 407 "Proxy Authentication Required").
+     * Supports the schemes the JDK handles transparently: Basic and Digest (NTLM proxies
+     * are not supported by {@code java.net.http} at all).
+     *
+     * <p>The credentials are scoped strictly to the proxy: the internal {@link Authenticator}
+     * only answers challenges where {@code getRequestorType() == RequestorType.PROXY}.
+     * Origin-server authentication (401 against Exchange) is untouched - it runs via the
+     * pre-emptive Basic header or the NTLM handshake legs, never via these credentials.
+     * Must be called together with {@link #proxy(String, int)}.
+     */
+    public JavaClient proxyCredentials(final String username, final String password) {
+        this.proxyUsername = username;
+        this.proxyPassword = password;
         return this;
     }
 
