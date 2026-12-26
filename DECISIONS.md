@@ -135,8 +135,9 @@ blocked on the stream gets an `IOException` and ends up in the existing
 `ews-client-java` implements NTLM (v2) authentication using the jcifs-ng engine
 (`eu.agno3.jcifs:jcifs-ng`, `jcifs.smb.NtlmContext`): `executeRequestWithNtlm()` runs the three
 handshake legs (plain request → Type 1 negotiate → Type 3 authenticate) against the 401 challenges.
-Credentials with a **non-empty domain** activate NTLM; without a domain, or with
-`setUseNtlm(false)`, the client falls back to Basic.
+Credentials with a **non-empty domain** activate NTLM; without a domain, the client
+falls back to Basic. This domain check is the only switch - the previously dead
+`useNtlm` flag was removed.
 
 ### Background
 
@@ -154,8 +155,9 @@ engine provides the Type 1/2/3 message handling; the glue code re-sends the requ
    between legs would break authentication.
 2. **Legacy protocol:** Microsoft is phasing NTLM out (deprecated in Apache HttpClient 5.3.1 as
    well). Treat this as legacy support; production clients should prefer `ews-client-apache5`.
-3. **Prototype scope:** the client still buffers responses as `String` and does not support gzip;
-   `abort()` inherits the throwing interface default (see D4).
+3. **No automated tests yet:** neither HTTP client module ships integration tests; verification
+   is manual (`mvn install` + live test against Exchange) until tests against a scripted HTTP
+   server are added.
 4. **Default engine configuration is fixed:** the engine runs on jcifs-ng defaults (empty
    properties = NTLMv2). Environments with legacy requirements (NTLMv1/LANMAN) must opt in via
    the explicit `cifsProperties(Properties)` setter; the engine is built lazily, so the
