@@ -41,10 +41,17 @@ import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.time.Duration;
-import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -63,7 +70,10 @@ import jcifs.smb.SmbException;
  * Exchange Client using Java's built-in HTTP client.
  *
  * Supports Basic authentication and NTLM(v2) authentication (via the jcifs-ng engine).
- * The response body is currently buffered as a String, and gzip encoding is not supported.
+ * Response bodies are streamed, not buffered: getInputStream() hands out the live
+ * response stream, which also makes hanging/streaming requests (GetStreamingEvents)
+ * work, provided abort() is used to disconnect them. Gzip/deflate responses are
+ * decoded by the API layer wrapping this stream according to Content-Encoding.
  *
  * TODO: this class is not yet complete.
  */
@@ -177,6 +187,15 @@ public class JavaClient implements ExchangeHttpClient {
             return this;
         }
 
+        /**
+         * Opts in to HTTP/2 for the shared clients - not recommended, see
+         * {@link JavaClient#http2()} for the risks. Default stays HTTP/1.1.
+         */
+        public Builder http2() {
+            client.http2();
+            return this;
+        }
+
         public Builder httpClient(final HttpClient httpClient) {
             client.httpClient(httpClient);
             return this;
@@ -225,6 +244,12 @@ public class JavaClient implements ExchangeHttpClient {
      */
     private volatile CookieHandler cookieHandler = null;
 
+    /** Shared client with redirects disabled (NTLM path and plain path by default). */
+    private volatile HttpClient clientNeverRedirects;
+
+    /** Shared client with redirects enabled (plain path when allowAutoRedirect is set). */
+    private volatile HttpClient clientAlwaysRedirects;
+
     /**
      * A single HttpClient instance, either injected via {@link #httpClient(HttpClient)} or
      * lazily built on first NTLM use. NTLM requires all three handshake legs to run on the
@@ -240,6 +265,13 @@ public class JavaClient implements ExchangeHttpClient {
      */
     private SSLContext sslContext;
 
+    /**
+     * HTTP version for the lazily built shared clients. Defaults to HTTP/1.1 on purpose
+     * (see {@link #http2()} and DECISIONS.md D7): it is what the Exchange clients and the
+     * Apache clients use, and it guarantees NTLM connection affinity.
+     */
+    private HttpClient.Version httpVersion = HttpClient.Version.HTTP_1_1;
+
     private Duration connectionTimeout = Duration.ofSeconds(30);
 
     /** jcifs-ng configuration context, created lazily. */
@@ -252,6 +284,28 @@ public class JavaClient implements ExchangeHttpClient {
      * domain controllers that no longer support NTLMv2.
      */
     private volatile Properties cifsProperties;
+
+    /**
+     * Shared daemon watchdog for the idle timeouts of response body streams (see
+     * {@link IdleTimeoutInputStream}). One thread per JavaClient instance, created lazily.
+     */
+    private ScheduledExecutorService idleWatchdog;
+
+    /**
+     * Returns the shared idle-timeout watchdog, creating it on first use.
+     */
+    private ScheduledExecutorService getWatchdog() {
+        synchronized (this) {
+            if (idleWatchdog == null) {
+                idleWatchdog = Executors.newSingleThreadScheduledExecutor(runnable -> {
+                    final Thread thread = new Thread(runnable, "ews-java-idle-watchdog");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+            }
+            return idleWatchdog;
+        }
+    }
 
     /**
      * Injects a pre-built HttpClient (composition over inheritance). Useful for tests and for
@@ -352,28 +406,78 @@ public class JavaClient implements ExchangeHttpClient {
     }
 
     /**
-     * Returns the shared HttpClient, using the injected one if present and otherwise
-     * creating one on first use. Note that the lazily built client does not follow
-     * redirects: a redirect between NTLM handshake legs would break the authentication.
+     * Opts in to HTTP/2 for the shared clients. <b>Default is HTTP/1.1</b> (as used by the
+     * Apache clients and by the EWS protocol as documented/tested by Microsoft).
+     *
+     * <p><b>Warning - why this is not the default:</b> HTTP/2 brings no measurable benefit
+     * for EWS (serial SOAP request/response patterns; header compression is noise next to
+     * the SOAP bodies), but carries real risks:
+     * <ul>
+     *   <li><b>NTLM connection affinity:</b> NTLM is connection-bound. Over HTTP/2 the JDK
+     *       client multiplexes concurrent requests onto ONE connection - an unauthenticated
+     *       stream can end up on the same connection that is mid-NTLM-handshake, and IIS
+     *       may reject it. Over HTTP/1.1 this cannot happen: the connection doing the
+     *       handshake cannot be shared.</li>
+     *   <li><b>Streaming subscriptions (GetStreamingEvents):</b> a 30-minute chunked
+     *       response over h2 shares the connection's flow-control windows with other
+     *       streams - untested against Exchange/IIS.</li>
+     *   <li><b>Untested wire protocol:</b> Microsoft's EWS support and this library's
+     *       Apache clients are HTTP/1.1; diverging makes debugging results
+     *       non-transferable.</li>
+     * </ul>
+     * A WARN message is logged when this is enabled.
      */
-    private HttpClient getSharedClient() {
+    public JavaClient http2() {
+        httpVersion = HttpClient.Version.HTTP_2;
+        log.warning("HTTP/2 enabled for this JavaClient: untested against EWS/Exchange and "
+                + "risky for NTLM connection affinity under concurrent requests. "
+                + "HTTP/1.1 is the default; see the http2() Javadoc.");
+        return this;
+    }
+
+    /**
+     * Returns a shared HttpClient for the given redirect mode, creating it on first use,
+     * or the injected one (see {@link #httpClient(HttpClient)}) if present.
+     *
+     * <p>The cached clients differ only in {@code followRedirects} - the one per-request
+     * setting that {@code java.net.http} only supports per-client and that must be
+     * honoured ({@code allowAutoRedirect}). Everything else that used to differ per
+     * request is gone on purpose: credentials are sent pre-emptively as a Basic header
+     * (no client-level {@code Authenticator} needed) and NTLM runs its own handshake and
+     * therefore always uses the redirects-disabled client - a redirect between NTLM
+     * handshake legs would break the authentication. Sharing clients instead of building
+     * one per request keeps the connection pool (and its TLS handshakes) reusable.
+     */
+    private HttpClient getSharedClient(final boolean allowRedirects) {
         final HttpClient injected = sharedClient;
         if (injected != null) {
             return injected;
         }
+        final HttpClient cached = allowRedirects ? clientAlwaysRedirects : clientNeverRedirects;
+        if (cached != null) {
+            return cached;
+        }
         synchronized (this) {
-            if (sharedClient == null) {
+            HttpClient client = allowRedirects ? clientAlwaysRedirects : clientNeverRedirects;
+            if (client == null) {
                 final HttpClient.Builder builder = HttpClient.newBuilder()
+                        .version(httpVersion)
                         .connectTimeout(connectionTimeout)
-                        .followRedirects(HttpClient.Redirect.NEVER);
+                        .followRedirects(allowRedirects
+                                ? HttpClient.Redirect.ALWAYS : HttpClient.Redirect.NEVER);
                 if (proxyHost != null && !proxyHost.isBlank()) {
                     builder.proxy(ProxySelector.of(new InetSocketAddress(proxyHost, proxyPort)));
                 }
                 applySslContext(builder);
                 applyCookieHandler(builder);
-                sharedClient = builder.build();
+                client = builder.build();
+                if (allowRedirects) {
+                    clientAlwaysRedirects = client;
+                } else {
+                    clientNeverRedirects = client;
+                }
             }
-            return sharedClient;
+            return client;
         }
     }
 
@@ -533,7 +637,12 @@ public class JavaClient implements ExchangeHttpClient {
 
     @Override
     public Request createPoolingRequest() {
-        return new JavaRequest();
+        // Pooling requests serve hanging/streaming subscriptions (GetStreamingEvents):
+        // their single response may stay open for up to 30 minutes, so no request
+        // timeout must be attached (see JavaRequest.pooling).
+        final JavaRequest request = new JavaRequest();
+        request.pooling = true;
+        return request;
     }
 
     @Override
@@ -544,6 +653,87 @@ public class JavaClient implements ExchangeHttpClient {
     // executeRequestWithNtlm(). Yes, NTLM is "broken by design", as they say, but it's our
     // reality, too ;-)
 
+    /**
+     * Wraps a response body stream with a per-read idle timeout - the JavaClient's
+     * equivalent of Apache5's {@code responseTimeout} (socket {@code SO_TIMEOUT}), which
+     * {@code java.net.http} cannot provide: there is no API to set a read timeout on the
+     * sockets of the JDK client. Without this wrapper, a connection that dies silently
+     * mid-transfer (NAT/firewall dropping state, lost network) blocks a {@code read()}
+     * call forever.
+     *
+     * <p>Semantics mirror {@code SO_TIMEOUT}: the timeout applies to the silence between
+     * two reads, not cumulatively - a stream delivering data can run indefinitely. The
+     * watchdog polls at half the idle timeout, so a stall is detected after 1x to 1.5x
+     * the configured time. When it fires, the underlying stream is closed, which also
+     * unblocks a reader blocked in {@code read()} with an {@link IOException} (same
+     * mechanism as {@link JavaRequest#abort()}).
+     */
+    private static final class IdleTimeoutInputStream extends FilterInputStream {
+
+        private final long idleTimeoutNanos;
+        private final long pollIntervalMillis;
+        private volatile long lastReadNanos;
+        private volatile ScheduledFuture<?> watchdogTask;
+        private final AtomicBoolean closed = new AtomicBoolean();
+
+        IdleTimeoutInputStream(final InputStream in, final long idleTimeoutMillis,
+                               final ScheduledExecutorService watchdog) {
+            super(in);
+            this.idleTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(idleTimeoutMillis);
+            this.pollIntervalMillis = Math.max(1, idleTimeoutMillis / 2);
+            this.lastReadNanos = System.nanoTime();
+            this.watchdogTask = watchdog.scheduleWithFixedDelay(
+                    this::checkIdle, pollIntervalMillis, pollIntervalMillis, TimeUnit.MILLISECONDS);
+        }
+
+        private void checkIdle() {
+            if (!closed.get() && System.nanoTime() - lastReadNanos >= idleTimeoutNanos) {
+                closed.set(true);
+                cancelWatchdogTask();
+                try {
+                    in.close();
+                } catch (final IOException e) {
+                    // ignore: the stream is already broken or closed
+                }
+            }
+        }
+
+        private void cancelWatchdogTask() {
+            final ScheduledFuture<?> task = watchdogTask;
+            if (task != null) {
+                task.cancel(false);
+            }
+        }
+
+        /**
+         * Marks "data was requested now", i.e. starts a fresh idle window for this read.
+         * Deliberately BEFORE the read, matching {@code SO_TIMEOUT} semantics: a read that
+         * blocks longer than the idle timeout is interrupted even if data would arrive late.
+         */
+        private void markRead() {
+            lastReadNanos = System.nanoTime();
+        }
+
+        @Override
+        public int read() throws IOException {
+            markRead();
+            return super.read();
+        }
+
+        @Override
+        public int read(final byte[] b, final int off, final int len) throws IOException {
+            markRead();
+            return super.read(b, off, len);
+        }
+
+        @Override
+        public void close() throws IOException {
+            closed.set(true);
+            cancelWatchdogTask();
+            super.close();
+        }
+    }
+
     protected class JavaRequest extends RequestFields {
 
         private final ByteArrayOutputStream post = new ByteArrayOutputStream();
@@ -551,7 +741,14 @@ public class JavaClient implements ExchangeHttpClient {
          * clones the buffer, so it is cached here and reused across NTLM handshake legs
          * instead of copying the whole body per leg. */
         private byte[] requestBody;
-        private HttpResponse<String> response;
+        /** The live response; the body is streamed, never buffered (see getInputStream). */
+        private HttpResponse<InputStream> response;
+        /** The in-flight execution, used by abort() to tear down a running request. */
+        private volatile CompletableFuture<HttpResponse<InputStream>> inFlight;
+        /** Pooling requests (streaming subscriptions) get no request timeout. */
+        private boolean pooling;
+        /** Memoized idle-timeout wrapper around the response body (non-pooling only). */
+        private InputStream bodyStream;
         private static final String authHeaderName = "Authorization";
         private String authHeaderContents = null;
         private String username;
@@ -611,8 +808,30 @@ public class JavaClient implements ExchangeHttpClient {
         }
 
 
+        /**
+         * Closes the response body stream. For a fully read response this returns the
+         * connection to the client's pool; for a streaming response it terminates it.
+         * Closes the idle-timeout wrapper when one exists, cancelling its watchdog task.
+         */
         @Override
         public void close() throws IOException {
+            closeBody();
+        }
+
+        /**
+         * Closes the response body (the idle-timeout wrapper if one was created, otherwise
+         * the raw stream) and thereby the watchdog task.
+         */
+        private void closeBody() throws IOException {
+            final InputStream stream = bodyStream;
+            if (stream != null) {
+                stream.close();
+                return;
+            }
+            final HttpResponse<InputStream> current = response;
+            if (current != null) {
+                current.body().close();
+            }
         }
 
         @Override
@@ -654,9 +873,13 @@ public class JavaClient implements ExchangeHttpClient {
                 if (isNtlmActive()) {
                     return executeRequestWithNtlm();
                 }
-                // use the injected shared client if present, otherwise build a per-request client
+                // use the injected shared client if present, otherwise the shared client for
+                // this request's redirect mode - shared, so connections get reused instead of
+                // a new client (new connection pool, new TLS handshake) per request
                 final HttpClient injected = sharedClient;
-                return executeRequestOnce(injected != null ? injected : buildClient(), buildRequestBuilder(null));
+                return executeRequestOnce(
+                        injected != null ? injected : getSharedClient(isAllowAutoRedirect()),
+                        buildRequestBuilder(null));
             } catch (URISyntaxException e) {
                 throw new EWSHttpException("invalid request URI: " + getUrl(), e);
             } catch (InterruptedException e) {
@@ -680,17 +903,19 @@ public class JavaClient implements ExchangeHttpClient {
                     false);
             try {
                 // Leg 1: unauthenticated request, expect 401 + NTLM advertisement
-                int code = executeRequestOnce(getSharedClient(), buildRequestBuilder(null));
+                int code = executeRequestOnce(getSharedClient(false), buildRequestBuilder(null));
                 if (code != 401 || !serverOffersNtlm()) {
                     return code;
                 }
+                discardResponseBody();
 
                 // Leg 2: Type 1 (negotiate) message
                 final byte[] type1 = ntlmContext.initSecContext(new byte[0], 0, 0);
-                code = executeRequestOnce(getSharedClient(), buildRequestBuilder(encodeNtlmToken(type1)));
+                code = executeRequestOnce(getSharedClient(false), buildRequestBuilder(encodeNtlmToken(type1)));
                 if (code != 401) {
                     return code;
                 }
+                discardResponseBody();
 
                 // Leg 3: answer the Type 2 (challenge) message with the Type 3 (authenticate) message
                 final String type2Token = extractNtlmChallengeToken();
@@ -699,7 +924,7 @@ public class JavaClient implements ExchangeHttpClient {
                 }
                 final byte[] type2 = Base64.getMimeDecoder().decode(type2Token);
                 final byte[] type3 = ntlmContext.initSecContext(type2, 0, type2.length);
-                return executeRequestOnce(getSharedClient(), buildRequestBuilder(encodeNtlmToken(type3)));
+                return executeRequestOnce(getSharedClient(false), buildRequestBuilder(encodeNtlmToken(type3)));
             } catch (final SmbException e) {
                 throw new EWSHttpException("NTLM authentication failed: " + e.getMessage(), e);
             }
@@ -707,6 +932,23 @@ public class JavaClient implements ExchangeHttpClient {
 
         private String encodeNtlmToken(final byte[] token) {
             return Base64.getEncoder().encodeToString(token);
+        }
+
+        /**
+         * Discards the current response body by closing its stream. Required between NTLM
+         * handshake legs: with a streaming body handler the connection only becomes reusable
+         * once the previous body has been read or closed - otherwise the next leg would run
+         * on a NEW connection and NTLM (connection-bound) would fail.
+         */
+        private void discardResponseBody() {
+            final HttpResponse<InputStream> current = response;
+            if (current != null) {
+                try {
+                    current.body().close();
+                } catch (final IOException e) {
+                    log.fine("closing the intermediate NTLM response body failed: " + e);
+                }
+            }
         }
 
         /**
@@ -745,8 +987,13 @@ public class JavaClient implements ExchangeHttpClient {
         private HttpRequest.Builder buildRequestBuilder(final String ntlmToken) throws URISyntaxException {
             final HttpRequest.Builder builder = HttpRequest
                     .newBuilder(getUrl().toURI())
-                    .timeout(Duration.ofMillis(getTimeout()))
                     .POST(HttpRequest.BodyPublishers.ofByteArray(getRequestBody()));
+            // Note on the request timeout: with a streaming body handler it only covers
+            // the time until the response HEADERS arrive, not the (potentially endless)
+            // body reading afterwards. Pooling/streaming requests get none at all.
+            if (!pooling) {
+                builder.timeout(Duration.ofMillis(getTimeout()));
+            }
             for (Map.Entry<String, String> entry : getHttpHeaders().entrySet()) {
                 String key = entry.getKey();
                 String value = entry.getValue();
@@ -773,56 +1020,99 @@ public class JavaClient implements ExchangeHttpClient {
             if (debugLogging) {
                 log.info("POST BODY: " + post);
             }
-            response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            // sendAsync + ofInputStream: the future completes as soon as the response HEADERS
+            // have arrived and the body is handed over as a live stream. This is what makes
+            // hanging/streaming requests (GetStreamingEvents) work at all: a blocking send()
+            // with a String body handler would never return, because the server keeps the
+            // chunked response open for up to 30 minutes.
+            inFlight = client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream());
+            try {
+                response = inFlight.get();
+            } catch (final ExecutionException e) {
+                // unwrap: callers expect the plain IOException (connect errors, timeouts, ...)
+                final Throwable cause = e.getCause() != null ? e.getCause() : e;
+                if (cause instanceof IOException) {
+                    throw (IOException) cause;
+                }
+                throw new IOException(cause);
+            } catch (final CancellationException e) {
+                // abort() was called while we were still waiting for the headers
+                throw new IOException("request aborted", e);
+            }
             setResponseCode(response.statusCode());
             setResponseContentType(response.headers().firstValue("Content-Type").orElse(null));
-            setResponseText(response.body());
             setContentEncoding(response.headers().firstValue("Content-Encoding").orElse(null));
+            // a new response invalidates any idle-timeout wrapper of a previous one
+            bodyStream = null;
+            // Note: the response body is NOT buffered here any more. getInputStream() hands out
+            // the live stream, and gzip/deflate responses are decoded by the API layer
+            // (ServiceRequestBase) wrapping that stream according to Content-Encoding.
+            // getResponseText() therefore stays empty (like the Apache5 client's reason phrase).
             // Set-Cookie processing happens in the CookieHandler (see allowCookies).
             if (debugLogging) {
-                log.info("Response: " + response.statusCode() + " " + response.body());
+                log.info("Response: " + response.statusCode() + " "
+                        + response.headers().firstValue("Content-Type").orElse("") + " (streaming)");
             } else {
                 log.fine("Response: " + response.statusCode());
             }
             return response.statusCode();
         }
 
-        private HttpClient buildClient() {
-            // Note: the NTLM path uses the shared client (see getSharedClient), because all
-            // handshake legs must run on the same connection. This per-request client stays
-            // for the plain/Basic path.
-            final HttpClient.Builder builder = HttpClient.newBuilder();
-            applySslContext(builder);
-            applyCookieHandler(builder);
-            return configure(builder).build();
-        }
-
-
         @Override
         public InputStream getInputStream() throws EWSHttpException, IOException {
-            return new ByteArrayInputStream(getResponseText().getBytes(StandardCharsets.UTF_8));
+            return getBodyStream();
         }
 
         @Override
         public InputStream getErrorStream() throws EWSHttpException {
-            return new ByteArrayInputStream(getResponseText().getBytes(StandardCharsets.UTF_8));
+            return getBodyStream();
         }
 
-        private HttpClient.Builder configure(final HttpClient.Builder builder) {
-            if (proxyHost != null && !proxyHost.isBlank()) {
-                builder.proxy(ProxySelector.of(new InetSocketAddress(getProxyHost(), getProxyPort())));
+        /**
+         * Returns the live, possibly still-open response body; gzip/deflate decoding is done
+         * by the API layer based on the Content-Encoding header.
+         *
+         * <p>For non-pooling requests the stream is wrapped with an idle timeout (the
+         * JavaClient's equivalent of Apache5's responseTimeout), because the request timeout
+         * only covers the headers phase with a streaming body handler. Pooling/streaming
+         * requests are NOT wrapped: their response may legitimately stay silent for long
+         * stretches while waiting for events.
+         */
+        private InputStream getBodyStream() throws EWSHttpException {
+            if (response == null) {
+                throw new EWSHttpException("Connection not established");
             }
+            final HttpResponse<InputStream> current = response;
+            if (pooling) {
+                return current.body();
+            }
+            InputStream stream = bodyStream;
+            if (stream == null) {
+                // idle timeout defaults to the per-request timeout, like Apache5's
+                // responseTimeout reuses the request config's timeout value
+                stream = bodyStream =
+                        new IdleTimeoutInputStream(current.body(), getTimeout(), getWatchdog());
+            }
+            return stream;
+        }
 
-
-            builder.authenticator(new Authenticator() {
-                @Override
-                protected PasswordAuthentication getPasswordAuthentication() {
-                    return new PasswordAuthentication(username, password.toCharArray());
-                }
-            });
-            return builder
-                    .followRedirects(isAllowAutoRedirect() ? HttpClient.Redirect.ALWAYS : HttpClient.Redirect.NEVER)
-                    .connectTimeout(Duration.of(getTimeout(), ChronoUnit.MILLIS));
+        /**
+         * Aborts this request if its execution is still in flight, tearing down the underlying
+         * connection instead of consuming the response body. Unlike {@link #close()}, this is
+         * safe for hanging/streaming requests whose response never ends. Idempotent: a reader
+         * thread blocked on the stream gets an IOException and disconnect handling is guarded
+         * by the isConnected check in HangingServiceRequestBase.
+         */
+        @Override
+        public void abort() throws IOException {
+            final CompletableFuture<HttpResponse<InputStream>> future = inFlight;
+            if (future != null && !future.isDone()) {
+                // request still waiting for the response headers: cancel it
+                future.cancel(true);
+            }
+            // headers already arrived: closing the body stream tears down the connection
+            // and unblocks any reader thread with an IOException
+            closeBody();
         }
 
     }
