@@ -156,8 +156,61 @@ engine provides the Type 1/2/3 message handling; the glue code re-sends the requ
    well). Treat this as legacy support; production clients should prefer `ews-client-apache5`.
 3. **Prototype scope:** the client still buffers responses as `String` and does not support gzip;
    `abort()` inherits the throwing interface default (see D4).
+4. **Default engine configuration is fixed:** the engine runs on jcifs-ng defaults (empty
+   properties = NTLMv2). Environments with legacy requirements (NTLMv1/LANMAN) must opt in via
+   the explicit `cifsProperties(Properties)` setter; the engine is built lazily, so the
+   properties must be set before the first authenticated request to be reliable.
 
 ### If the assumption changes
 
 If jcifs-ng causes licensing or dependency issues, the NTLM engine could be replaced by a minimal
 in-repo NTLMv2 message implementation, at the cost of significantly more code to maintain.
+
+## D6: TLS in the java.net.http client is strict by configuration, not lenient by default
+
+**Date:** 2026-12-09 · **Status:** accepted (prototype)
+
+### Decision
+
+`JavaClient` accepts an explicit `SSLContext` (`sslContext(...)`) and offers convenience methods
+`trustPemFile(Path)` / `trustPem(String)` that build a context whose **only** trust anchors are the
+certificates in the given PEM (company CA or the Exchange server certificate for direct trust).
+Validation then runs through the standard `TrustManagerFactory` - strict chain validation plus the
+JDK's always-on hostname verification. No lenient shortcuts are involved.
+
+### Precedence
+
+1. configured `SSLContext` (strict, only the given PEM's anchors) - a warning is logged if
+   `ignoreSecurityErrors()` is also set, because the strict context then wins;
+2. insecure mode (trust everything, JVM-wide hostname verification disabled) - development only;
+3. no configuration - the JVM default trust store applies.
+
+### Scope notes
+
+- This deliberately does **not** use the lenient single-certificate shortcut of
+  `EwsX509TrustManager` that the Apache clients inherit from upstream.
+- The equivalent change for `ews-client-apache5` (replacing the default `NoopHostnameVerifier`
+  and the single-certificate shortcut) is a separate, still open item.
+
+### Insecure mode is a documented, JVM-global side effect (accepted)
+
+The JDK `java.net.http` client has **no per-client hostname verifier**. Disabling hostname
+verification therefore requires setting the system property
+`jdk.internal.httpclient.disableHostnameVerification`, which the JDK reads globally: it affects
+every `HttpClient` in the process, including those created by other libraries. Removing this hack
+entirely is not possible without removing insecure mode itself, so we keep it and document it
+(warning in the Javadoc of `Tls.insecure()` and `ignoreSecurityErrors()`). Consequences:
+
+- insecure mode is for **development only**, never for production or any process that makes
+  other HTTPS calls;
+- the `Tls` decision API makes the safe alternatives first-class: `trustPemFile` / `trustPem`
+  (company CA or direct server trust) cover the legitimate self-signed-certificate use cases
+  with strict validation.
+
+### Builder forces the decision
+
+`JavaClient.builder().build(Tls)` takes the TLS decision as a **required** argument - there is no
+no-arg `build()`. The decision set is a sealed interface (`JavaClient.Tls`): `trustPemFile`,
+`trustPem`, `sslContext`, `insecure`, `systemDefault`. PEM-based decisions are parsed at build
+time, so an invalid PEM fails fast instead of on first request. The pre-existing fluent setters
+on `JavaClient` remain for compatibility; new code should go through the builder.

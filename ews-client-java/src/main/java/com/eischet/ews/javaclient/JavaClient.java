@@ -33,14 +33,23 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Properties;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
 
 import jcifs.CIFSContext;
 import jcifs.CIFSException;
@@ -62,24 +71,280 @@ public class JavaClient implements ExchangeHttpClient {
 
     private static final Logger log = Logger.getLogger(JavaClient.class.getCanonicalName());
 
+    /**
+     * Returns a builder whose {@code build(Tls)} <b>requires</b> an explicit TLS decision:
+     * there is no way to construct a client without choosing one of the {@link Tls} options.
+     */
+    public static Builder builder() {
+        return new Builder();
+    }
+
+    /**
+     * The mandatory TLS decision when building a {@link JavaClient} via {@link Builder#build(Tls)}.
+     * Sealed on purpose: the set of possible decisions is closed and each one is explicit.
+     */
+    public sealed interface Tls {
+
+        /** Strictly trust exactly the certificate(s) in the given PEM file (company CA or
+         *  server certificate); strict chain + hostname validation against nothing else. */
+        static Tls trustPemFile(final Path pemFile) {
+            return new PemFile(pemFile);
+        }
+
+        /** Same as {@link #trustPemFile(Path)}, with the PEM contents given directly. */
+        static Tls trustPem(final String pemContents) {
+            return new Pem(pemContents);
+        }
+
+        /** Use the given, fully custom SSLContext. */
+        static Tls sslContext(final SSLContext sslContext) {
+            return new Context(sslContext);
+        }
+
+        /**
+         * Trust everything, certificate and hostname verification disabled.
+         * Development only.
+         *
+         * <p><b>Warning - JVM-wide side effect:</b> the JDK's {@code java.net.http}
+         * client has no per-client hostname verifier, so disabling hostname verification
+         * requires setting the system property
+         * {@code jdk.internal.httpclient.disableHostnameVerification} - which is global
+         * and affects <b>every</b> {@code HttpClient} in the process, including ones
+         * created by other libraries. Never use this in production or in a process that
+         * makes HTTPS calls to anything other than your development Exchange.
+         * Prefer {@link #trustPemFile(Path)} / {@link #trustPem(String)} instead.
+         */
+        static Tls insecure() {
+            return new Insecure();
+        }
+
+        /** Use the JVM default trust store (strict, standard validation). */
+        static Tls systemDefault() {
+            return new SystemDefault();
+        }
+
+        record PemFile(Path pemFile) implements Tls {
+            public PemFile {
+                java.util.Objects.requireNonNull(pemFile, "pemFile");
+            }
+        }
+
+        record Pem(String pemContents) implements Tls {
+            public Pem {
+                java.util.Objects.requireNonNull(pemContents, "pemContents");
+            }
+        }
+
+        record Context(SSLContext sslContext) implements Tls {
+            public Context {
+                java.util.Objects.requireNonNull(sslContext, "sslContext");
+            }
+        }
+
+        record Insecure() implements Tls {}
+
+        record SystemDefault() implements Tls {}
+    }
+
+    /**
+     * Builder for {@link JavaClient}. The TLS decision is not part of the fluent chain but
+     * a required argument of {@link #build(Tls)} - a client cannot be built without one.
+     */
+    public static final class Builder {
+
+        private final JavaClient client = new JavaClient();
+
+        private Builder() {
+        }
+
+        public Builder allowCookies() {
+            client.allowCookies();
+            return this;
+        }
+
+        public Builder debugLogging() {
+            client.enableDebugLogging();
+            return this;
+        }
+
+        public Builder proxy(final String proxyHost, final int proxyPort) {
+            client.proxy(proxyHost, proxyPort);
+            return this;
+        }
+
+        public Builder connectionTimeout(final Duration connectionTimeout) {
+            client.connectionTimeout(connectionTimeout);
+            return this;
+        }
+
+        public Builder httpClient(final HttpClient httpClient) {
+            client.httpClient(httpClient);
+            return this;
+        }
+
+        /**
+         * Configures the jcifs-ng engine (NTLM) with explicit properties instead of the
+         * empty default (jcifs-ng defaults = NTLMv2). See
+         * {@link JavaClient#cifsProperties(Properties)}.
+         */
+        public Builder cifsProperties(final Properties properties) {
+            client.cifsProperties(properties);
+            return this;
+        }
+
+        /**
+         * Builds the client, applying the mandatory TLS decision. PEM-based decisions are
+         * parsed right here, so an invalid PEM fails fast at build time, not on first use.
+         */
+        public JavaClient build(final Tls tls) {
+            if (tls instanceof Tls.PemFile pemFile) {
+                client.trustPemFile(pemFile.pemFile());
+            } else if (tls instanceof Tls.Pem pem) {
+                client.trustPem(pem.pemContents());
+            } else if (tls instanceof Tls.Context context) {
+                client.sslContext(context.sslContext());
+            } else if (tls instanceof Tls.Insecure) {
+                client.ignoreSecurityErrors();
+            } else if (tls instanceof Tls.SystemDefault) {
+                // nothing to configure - the JVM default trust store applies
+            }
+            return client;
+        }
+    }
+
     private boolean insecure;
     private boolean debugLogging;
     private String proxyHost;
     private int proxyPort = 8080;
 
-    private CopyOnWriteArrayList<String> cookies = null;
+    /**
+     * Optional RFC 6265 cookie handler, enabled via {@link #allowCookies()}. Shared by
+     * the NTLM client and the per-request clients, so cookies survive across requests
+     * (e.g. Exchange load-balancer affinity via X-BEResource). NTLM itself does not
+     * need cookies: it is header- and connection-bound.
+     */
+    private volatile CookieHandler cookieHandler = null;
 
     /**
-     * A single HttpClient instance reused across requests. NTLM requires all three handshake
-     * legs to run on the same (keep-alive) connection; reusing one client keeps the JDK's
-     * connection pool handing back the same connection for the consecutive legs.
+     * A single HttpClient instance, either injected via {@link #httpClient(HttpClient)} or
+     * lazily built on first NTLM use. NTLM requires all three handshake legs to run on the
+     * same (keep-alive) connection; reusing one client keeps the JDK's connection pool
+     * handing back the same connection for the consecutive legs.
      */
     private volatile HttpClient sharedClient;
+
+    /**
+     * Explicit TLS configuration. When set, it is used for all HTTPS connections instead of
+     * the JVM default trust store or the insecure (trust-everything) mode. Build it with
+     * {@link #trustPemFile(Path)} / {@link #trustPem(String)} or pass your own.
+     */
+    private SSLContext sslContext;
 
     private Duration connectionTimeout = Duration.ofSeconds(30);
 
     /** jcifs-ng configuration context, created lazily. */
     private CIFSContext cifsContext;
+
+    /**
+     * Optional explicit jcifs-ng configuration (NTLM engine). When null (default), the
+     * engine is configured with empty properties, i.e. the jcifs-ng defaults (NTLMv2).
+     * Set via {@link #cifsProperties(Properties)} for legacy environments, e.g. old
+     * domain controllers that no longer support NTLMv2.
+     */
+    private volatile Properties cifsProperties;
+
+    /**
+     * Injects a pre-built HttpClient (composition over inheritance). Useful for tests and for
+     * custom TLS/proxy/executor setups. The injected client is used for the NTLM handshake legs
+     * and for all subsequent plain requests.
+     *
+     * <p><b>The injected client wins for everything</b> - the JavaClient's own fluent settings
+     * are <b>not</b> applied to it (an {@link HttpClient} is immutable after build):
+     * {@code sslContext(...)}/{@code trustPem...}/{@code Tls} (TLS is now your responsibility),
+     * {@code allowCookies()} (set a {@code cookieHandler(...)} yourself if needed),
+     * {@code proxy(...)} and {@code connectionTimeout(...)}. The mandatory
+     * {@code build(Tls)} argument is still required but becomes a no-op declaration.
+     *
+     * <p><b>NTLM requirement:</b> configure {@code followRedirects(Redirect.NEVER)} - a redirect
+     * between NTLM handshake legs would break the authentication.
+     */
+    public JavaClient httpClient(final HttpClient httpClient) {
+        this.sharedClient = httpClient;
+        return this;
+    }
+
+    /**
+     * Uses the given SSLContext for all HTTPS connections. The client then validates
+     * server certificates strictly (chain and hostname) against the trust material of
+     * this context - and nothing else. Note that java.net.http always performs strict
+     * hostname verification; a context built from a PEM only needs to contain the trust
+     * anchors (CA certificate or the server certificate itself for direct trust).
+     */
+    public JavaClient sslContext(final SSLContext sslContext) {
+        this.sslContext = sslContext;
+        return this;
+    }
+
+    /**
+     * Trusts exactly the certificate(s) contained in the given PEM file (e.g. the company
+     * CA certificate or the Exchange server certificate) and nothing else: certificates are
+     * validated strictly against these anchors, including hostname verification. Replaces
+     * the JVM default trust store.
+     *
+     * @throws IllegalArgumentException if the file cannot be read or contains no certificates
+     */
+    public JavaClient trustPemFile(final Path pemFile) {
+        try (final InputStream in = Files.newInputStream(pemFile)) {
+            this.sslContext = buildSslContextFromPem(in);
+        } catch (final IOException | GeneralSecurityException e) {
+            throw new IllegalArgumentException("cannot build an SSLContext from PEM file " + pemFile, e);
+        }
+        return this;
+    }
+
+    /**
+     * Same as {@link #trustPemFile(Path)}, but takes the PEM contents directly (e.g. an
+     * embedded company CA certificate).
+     *
+     * @throws IllegalArgumentException if the PEM contains no certificates
+     */
+    public JavaClient trustPem(final String pemContents) {
+        try {
+            this.sslContext = buildSslContextFromPem(
+                    new ByteArrayInputStream(pemContents.getBytes(StandardCharsets.UTF_8)));
+        } catch (final IOException | GeneralSecurityException e) {
+            throw new IllegalArgumentException("cannot build an SSLContext from the given PEM", e);
+        }
+        return this;
+    }
+
+    /**
+     * Builds an SSLContext whose only trust anchors are the certificates in the given PEM
+     * stream (one or more "-----BEGIN CERTIFICATE-----" blocks). Validation then uses the
+     * standard TrustManagerFactory, i.e. strict chain validation against exactly those
+     * anchors - deliberately NOT the lenient single-certificate shortcut of
+     * {@code EwsX509TrustManager} used by the Apache clients.
+     */
+    private static SSLContext buildSslContextFromPem(final InputStream pem)
+            throws IOException, GeneralSecurityException {
+        final CertificateFactory certificateFactory = CertificateFactory.getInstance("X.509");
+        final KeyStore trustStore = KeyStore.getInstance(KeyStore.getDefaultType());
+        trustStore.load(null, null);
+        int index = 0;
+        for (final Certificate certificate : certificateFactory.generateCertificates(pem)) {
+            trustStore.setCertificateEntry("ews-pem-" + index, certificate);
+            index++;
+        }
+        if (index == 0) {
+            throw new IllegalArgumentException("the given PEM contains no certificates");
+        }
+        final TrustManagerFactory trustManagerFactory =
+                TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        trustManagerFactory.init(trustStore);
+        final SSLContext context = SSLContext.getInstance("TLS");
+        context.init(null, trustManagerFactory.getTrustManagers(), new SecureRandom());
+        return context;
+    }
 
     public JavaClient connectionTimeout(final Duration connectionTimeout) {
         this.connectionTimeout = connectionTimeout;
@@ -87,35 +352,40 @@ public class JavaClient implements ExchangeHttpClient {
     }
 
     /**
-     * Returns the shared HttpClient, creating it on first use. Note that redirects are
-     * disabled: a redirect between NTLM handshake legs would break the authentication.
+     * Returns the shared HttpClient, using the injected one if present and otherwise
+     * creating one on first use. Note that the lazily built client does not follow
+     * redirects: a redirect between NTLM handshake legs would break the authentication.
      */
-    protected HttpClient getSharedClient() {
-        HttpClient result = sharedClient;
-        if (result == null) {
-            synchronized (this) {
-                result = sharedClient;
-                if (result == null) {
-                    final HttpClient.Builder builder = HttpClient.newBuilder()
-                            .connectTimeout(connectionTimeout)
-                            .followRedirects(HttpClient.Redirect.NEVER);
-                    if (proxyHost != null && !proxyHost.isBlank()) {
-                        builder.proxy(ProxySelector.of(new InetSocketAddress(proxyHost, proxyPort)));
-                    }
-                    if (insecure) {
-                        try {
-                            System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
-                            builder.sslContext(BlindSSLSocketFactory.getSSLContext());
-                        } catch (final Exception e) {
-                            log.log(Level.SEVERE, "FAILED to create an 'insecure' HTTP client!", e);
-                        }
-                    }
-                    result = builder.build();
-                    sharedClient = result;
-                }
-            }
+    private HttpClient getSharedClient() {
+        final HttpClient injected = sharedClient;
+        if (injected != null) {
+            return injected;
         }
-        return result;
+        synchronized (this) {
+            if (sharedClient == null) {
+                final HttpClient.Builder builder = HttpClient.newBuilder()
+                        .connectTimeout(connectionTimeout)
+                        .followRedirects(HttpClient.Redirect.NEVER);
+                if (proxyHost != null && !proxyHost.isBlank()) {
+                    builder.proxy(ProxySelector.of(new InetSocketAddress(proxyHost, proxyPort)));
+                }
+                applySslContext(builder);
+                applyCookieHandler(builder);
+                sharedClient = builder.build();
+            }
+            return sharedClient;
+        }
+    }
+
+    /**
+     * Attaches the shared {@link CookieHandler} (if enabled) to a {@link HttpClient} builder,
+     * so all clients of this JavaClient share one cookie state.
+     */
+    private void applyCookieHandler(final HttpClient.Builder builder) {
+        final CookieHandler handler = cookieHandler;
+        if (handler != null) {
+            builder.cookieHandler(handler);
+        }
     }
 
     /**
@@ -126,8 +396,11 @@ public class JavaClient implements ExchangeHttpClient {
         if (result == null) {
             synchronized (this) {
                 if (cifsContext == null) {
+                    final Properties properties = cifsProperties;
                     try {
-                        cifsContext = new BaseContext(new PropertyConfiguration(new Properties()));
+                        cifsContext = properties != null
+                                ? new BaseContext(new PropertyConfiguration(properties))
+                                : new BaseContext(new PropertyConfiguration(new Properties()));
                     } catch (final CIFSException e) {
                         throw new IllegalStateException("cannot initialize the jcifs-ng configuration", e);
                     }
@@ -138,11 +411,77 @@ public class JavaClient implements ExchangeHttpClient {
         return result;
     }
 
-    public JavaClient allowCookies() {
-        cookies = new CopyOnWriteArrayList<>();
+    /**
+     * Configures the jcifs-ng engine (NTLM) with explicit properties, instead of the
+     * empty default (jcifs-ng defaults = NTLMv2). Only needed in legacy environments,
+     * e.g. domain controllers that no longer support NTLMv2 - see the jcifs-ng
+     * documentation for the available keys. The properties are validated and copied
+     * at set time (invalid values fail fast with {@link IllegalArgumentException});
+     * the NTLM engine is rebuilt lazily, so this takes effect on the next request
+     * (it must be called before the first authenticated request to be reliable).
+     */
+    public JavaClient cifsProperties(final Properties properties) {
+        if (properties == null) {
+            throw new IllegalArgumentException("cifs properties must not be null");
+        }
+        final Properties copy = new Properties();
+        copy.putAll(properties);
+        try {
+            new PropertyConfiguration(copy); // fail fast on invalid values
+        } catch (final CIFSException e) {
+            throw new IllegalArgumentException("invalid jcifs-ng properties: " + e.getMessage(), e);
+        }
+        this.cifsProperties = copy;
+        this.cifsContext = null; // force a lazy rebuild with the new configuration
         return this;
     }
 
+    /**
+     * Configures TLS on the builder in this order of precedence:
+     * 1. an explicitly configured SSLContext (e.g. from a PEM) - strict validation
+     *    against exactly its trust anchors;
+     * 2. insecure mode (trust everything, JVM-wide hostname verification disabled) -
+     *    for development only;
+     * 3. nothing - the JVM default trust store applies.
+     */
+    private void applySslContext(final HttpClient.Builder builder) {
+        if (sslContext != null) {
+            if (insecure) {
+                log.warning("sslContext is configured; ignoring ignoreSecurityErrors()");
+            }
+            builder.sslContext(sslContext);
+        } else if (insecure) {
+            try {
+                // Deliberate, documented JVM-wide side effect (see Tls.insecure()): the JDK
+                // java.net.http client has no per-client hostname verifier, so disabling it
+                // can only be done via this global system property. It affects EVERY
+                // HttpClient in this process, not just ours. Development only!
+                // https://stackoverflow.com/questions/52988677/allow-insecure-https-connection-for-java-jdk-11-httpclient
+                System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
+                builder.sslContext(BlindSSLSocketFactory.getSSLContext());
+            } catch (final Exception e) {
+                log.log(Level.SEVERE, "FAILED to create an 'insecure' HTTP client!", e);
+            }
+        }
+    }
+
+    /**
+     * Enables cookie handling using a {@link CookieManager} attached to the
+     * {@link HttpClient}s. This gives proper RFC 6265 behaviour (duplicate removal,
+     * expiry, domain/path matching) instead of echoing every Set-Cookie header back
+     * verbatim, which used to make the old cookie list grow without bound.
+     */
+    public JavaClient allowCookies() {
+        cookieHandler = new CookieManager();
+        return this;
+    }
+
+    /**
+     * Enables insecure mode (trust everything, hostname verification disabled).
+     * Development only - and see {@link Tls#insecure()} for the JVM-wide side effect:
+     * the required system property is global and affects every HttpClient in the
+     * process. Prefer a PEM trust anchor ({@link #trustPemFile(Path)}) instead.
+     */
     public JavaClient ignoreSecurityErrors() {
         setInsecure(true);
         return this;
@@ -262,7 +601,7 @@ public class JavaClient implements ExchangeHttpClient {
             this.username = username;
             this.domain = domain;
             this.password = password;
-            // TODO: other modes of Authentication, actually use Cookies, etc.
+            // TODO: other modes of Authentication (cookies are handled via allowCookies).
             if (username == null || username.isEmpty()) {
                 authHeaderContents = null;
             } else {
@@ -315,7 +654,9 @@ public class JavaClient implements ExchangeHttpClient {
                 if (isNtlmActive()) {
                     return executeRequestWithNtlm();
                 }
-                return executeRequestOnce(buildClient(), buildRequestBuilder(null));
+                // use the injected shared client if present, otherwise build a per-request client
+                final HttpClient injected = sharedClient;
+                return executeRequestOnce(injected != null ? injected : buildClient(), buildRequestBuilder(null));
             } catch (URISyntaxException e) {
                 throw new EWSHttpException("invalid request URI: " + getUrl(), e);
             } catch (InterruptedException e) {
@@ -420,14 +761,8 @@ public class JavaClient implements ExchangeHttpClient {
                 }
                 builder.header(authHeaderName, "NTLM " + ntlmToken);
             }
-            if (cookies != null) {
-                for (final String cookie : cookies) {
-                    if (debugLogging) {
-                        log.info("Cookie: " + cookie);
-                    }
-                    builder.header("Cookie", cookie);
-                }
-            }
+            // cookies are handled by the configured CookieHandler (see allowCookies),
+            // not by manual headers - setting them here as well would send duplicates.
             return builder;
         }
 
@@ -443,9 +778,7 @@ public class JavaClient implements ExchangeHttpClient {
             setResponseContentType(response.headers().firstValue("Content-Type").orElse(null));
             setResponseText(response.body());
             setContentEncoding(response.headers().firstValue("Content-Encoding").orElse(null));
-            if (cookies != null) {
-                cookies.addAll(response.headers().allValues("Set-Cookie"));
-            }
+            // Set-Cookie processing happens in the CookieHandler (see allowCookies).
             if (debugLogging) {
                 log.info("Response: " + response.statusCode() + " " + response.body());
             } else {
@@ -458,17 +791,10 @@ public class JavaClient implements ExchangeHttpClient {
             // Note: the NTLM path uses the shared client (see getSharedClient), because all
             // handshake legs must run on the same connection. This per-request client stays
             // for the plain/Basic path.
-            try {
-                if (insecure) {
-                    // They'll eventually go around to fixing this in the JDK, I hope...
-                    // https://stackoverflow.com/questions/52988677/allow-insecure-https-connection-for-java-jdk-11-httpclient
-                    System.setProperty("jdk.internal.httpclient.disableHostnameVerification", "true");
-                    return configure(HttpClient.newBuilder().sslContext(BlindSSLSocketFactory.getSSLContext())).build();
-                }
-            } catch (Exception e) {
-                log.log(Level.SEVERE, "FAILED to create an 'insecure' HTTP client!", e);
-            }
-            return configure(HttpClient.newBuilder()).build();
+            final HttpClient.Builder builder = HttpClient.newBuilder();
+            applySslContext(builder);
+            applyCookieHandler(builder);
+            return configure(builder).build();
         }
 
 
