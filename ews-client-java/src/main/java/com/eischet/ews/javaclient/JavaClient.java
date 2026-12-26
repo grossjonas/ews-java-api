@@ -1076,6 +1076,11 @@ public class JavaClient implements ExchangeHttpClient {
             for (Map.Entry<String, String> entry : getHttpHeaders().entrySet()) {
                 String key = entry.getKey();
                 String value = entry.getValue();
+                if (value == null) {
+                    // HttpRequest.Builder rejects null values with an NPE; unset request
+                    // fields (e.g. a caller that never set a user agent) are skipped instead
+                    continue;
+                }
                 if (debugLogging) {
                     log.info("HTTP header: " + key + ": " + value);
                 }
