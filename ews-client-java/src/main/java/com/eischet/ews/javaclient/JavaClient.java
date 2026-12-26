@@ -802,15 +802,14 @@ public class JavaClient implements ExchangeHttpClient {
         private String domain;
         private String password;
 
-        private boolean useNtlm = true;
-
-        public boolean isUseNtlm() {
-            return useNtlm;
-        }
-
-        public void setUseNtlm(final boolean useNtlm) {
-            this.useNtlm = useNtlm;
-        }
+        /**
+         * Error bodies are drained up to this limit on close() so the connection can
+         * return to the client's pool (the JavaClient equivalent of Apache5's
+         * {@code EntityUtils.consume}); larger or endless (streaming) bodies are closed
+         * without draining - the connection is then discarded, which is what happens
+         * today anyway, and abort() is the tool for streaming requests.
+         */
+        private static final int MAX_DRAIN_BYTES = 64 * 1024;
 
         @Override
         public void prepareConnection() {
@@ -867,17 +866,47 @@ public class JavaClient implements ExchangeHttpClient {
 
         /**
          * Closes the response body (the idle-timeout wrapper if one was created, otherwise
-         * the raw stream) and thereby the watchdog task.
+         * the raw stream) and thereby the watchdog task. An unread body is first drained up
+         * to {@link #MAX_DRAIN_BYTES} - like Apache5's {@code EntityUtils.consume()}: closing
+         * an unread stream in {@code java.net.http} discards the underlying connection
+         * instead of returning it to the pool, so every error response would cost a fresh
+         * TCP + TLS handshake. Pooling requests are never drained (their bodies are endless).
          */
         private void closeBody() throws IOException {
             final InputStream stream = bodyStream;
             if (stream != null) {
-                stream.close();
+                drainAndClose(stream);
                 return;
             }
             final HttpResponse<InputStream> current = response;
             if (current != null) {
-                current.body().close();
+                drainAndClose(current.body());
+            }
+        }
+
+        /**
+         * Drains up to {@link #MAX_DRAIN_BYTES} bytes (or until EOF, whichever comes first)
+         * and then closes the stream. A body already read to EOF by the caller hits EOF
+         * immediately, so the drain is a no-op on the normal path. The cap keeps this safe
+         * for bodies that never end: at most 64 KB are read before closing.
+         */
+        private void drainAndClose(final InputStream stream) throws IOException {
+            try {
+                if (pooling) {
+                    return;
+                }
+                final byte[] buffer = new byte[8192];
+                long drained = 0;
+                while (drained < MAX_DRAIN_BYTES) {
+                    final int read = stream.read(buffer, 0,
+                            (int) Math.min(buffer.length, MAX_DRAIN_BYTES - drained));
+                    if (read < 0) {
+                        break;
+                    }
+                    drained += read;
+                }
+            } finally {
+                stream.close();
             }
         }
 
@@ -903,11 +932,14 @@ public class JavaClient implements ExchangeHttpClient {
         }
 
         /**
-         * NTLM is in effect when enabled and a domain was configured: NTLMv2 needs
-         * DOMAIN\user. Without a domain, authentication falls back to Basic.
+         * NTLM is in effect when a domain was configured: NTLMv2 needs DOMAIN\user.
+         * Without a domain, authentication falls back to Basic. This domain check is
+         * currently the only NTLM on/off switch; an explicit switch, if ever needed,
+         * belongs in the {@link Builder} (NTLM is a connection-level property, not a
+         * per-request decision).
          */
         private boolean isNtlmActive() {
-            return useNtlm && domain != null && !domain.isBlank()
+            return domain != null && !domain.isBlank()
                     && username != null && !username.isEmpty();
         }
 
@@ -1089,12 +1121,15 @@ public class JavaClient implements ExchangeHttpClient {
             setResponseCode(response.statusCode());
             setResponseContentType(response.headers().firstValue("Content-Type").orElse(null));
             setContentEncoding(response.headers().firstValue("Content-Encoding").orElse(null));
+            // java.net.http exposes no reason phrase, so getResponseText() stays an empty
+            // string - like the Apache5 client's (usually absent) reason phrase. Setting
+            // this explicitly avoids "(500)null" in HttpErrorException messages.
+            setResponseText("");
             // a new response invalidates any idle-timeout wrapper of a previous one
             bodyStream = null;
             // Note: the response body is NOT buffered here any more. getInputStream() hands out
             // the live stream, and gzip/deflate responses are decoded by the API layer
             // (ServiceRequestBase) wrapping that stream according to Content-Encoding.
-            // getResponseText() therefore stays empty (like the Apache5 client's reason phrase).
             // Set-Cookie processing happens in the CookieHandler (see allowCookies).
             if (debugLogging) {
                 log.info("Response: " + response.statusCode() + " "
