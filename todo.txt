@@ -1,1 +1,44 @@
-TODO: add your TODOs here.
+# TODO
+
+Open work items for this fork, in priority order.
+Update this file whenever the plan changes; move finished items to "Done" at the bottom.
+
+## Open
+
+1. [~] **Integration tests for the JavaClient** — PR #8 (draft): scripted HTTP stub tests
+   (plain requests, error bodies, pre-emptive Basic, cookies, abort, 3-leg NTLM handshake,
+   Basic fallback) plus an env-gated live test (`EWS_URL`, `EWS_USER`, `EWS_DOMAIN`,
+   `EWS_PASSWORD`, `EWS_CA_PEM`).
+   Waiting on: local `mvn test` (stub tests green, `LiveExchangeTest` skipped), optionally a
+   live run against the real Exchange. Then un-draft the PR.
+   Follow-up: reuse the stub fixture for `ews-client-apache5` (parity tests).
+2. [ ] **RequestFields defaults cleanup** — the default implementations read *request* instead
+   of *response* headers (breaks Autodiscover `Location`); deprecate/remove them in a mini-PR
+   against `main`.
+3. [ ] **Apache5 TLS counterpart** — `NoopHostnameVerifier` / `EwsX509TrustManager`
+   single-cert shortcut should get an API analogous to the JavaClient's `Tls` builder
+   (see DECISIONS.md D6). Separate PR.
+4. [ ] **jcifs dependency assessment** — we only use jcifs-ng for NTLM message crypto
+   (Type-1/Type-3 generation, Type-2 parsing). Decide: keep jcifs-ng vs. implement the
+   NTLM crypto ourselves (MD4, HMAC-MD5, DES/RC4, message marshalling). Own PR with a
+   written trade-off comparison.
+5. [ ] **Real request streaming** — `ServiceRequestBase` (~line 688) casts the request body
+   to `ByteArrayOutputStream`, buffering the whole body on the heap (matters for large mail /
+   attachments). Replace with a re-settable `InputStream` supplier so the body can be sent
+   once per NTLM leg. Cross-module change.
+6. [ ] **D2 verification against a live Exchange** — responseTimeout / idle timeout plus a
+   streaming subscription with `disconnect()`; relevant for both clients
+   (`LiveExchangeTest` from PR #8 covers the first step).
+7. [ ] **TamboUI scaffolding + FirmEwsHttpClient** — TUI calendar/mail client in Java
+   (port of ewstui; DTOs as records, `MailClient` facade) plus a corporate client with
+   company CA trust store and strict hostname checking.
+
+## Done
+
+- [x] PRs #1–#6: Apache4↔Apache5 alignment (all merged)
+- [x] PR #7 (merged, `main` = c72f3ca): JavaClient production-grade HTTP layer — NTLM(v2)
+  via jcifs-ng, injected HttpClient, TLS via `Tls` builder (PemFile/Pem/Context/Insecure/
+  SystemDefault), CookieManager, response streaming + abort, shared-client reuse,
+  proxy credentials (407-scoped), idle timeout on body reads, HTTP/1.1 default with
+  `http2()` opt-in (D7), response-header fix, P7 polish, DECISIONS.md D5 refresh.
+- [~] PR #8 (draft): see item 1.
